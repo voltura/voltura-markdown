@@ -1,12 +1,15 @@
 #include "edit.h"
+#include "line-endings.h"
 #include "md4c.h"
 #include <algorithm>
+#include <array>
 #include <cwctype>
 #include <fstream>
-#include <map>
 #include <set>
 #include <shlwapi.h>
 #include <stdexcept>
+#include <unordered_map>
+#include <utility>
 
 namespace vm {
 std::wstring markdownFileDestination(const std::filesystem::path &path) {
@@ -26,6 +29,8 @@ std::wstring markdownFileDestination(const std::filesystem::path &path) {
     return result;
 }
 std::wstring editText(std::wstring_view text) {
+    if (text.find(L'\r') == text.npos)
+        return std::wstring(text);
     std::wstring out;
     out.reserve(text.size());
     for (size_t i = 0; i < text.size(); ++i) {
@@ -360,80 +365,152 @@ TextEdit insertMarkdown(std::wstring_view s, size_t start, size_t end, Insert ki
 FileBaseline readBaseline(const std::filesystem::path &path) {
     if (path.empty())
         return {};
-    std::error_code error;
-    bool exists = std::filesystem::exists(path, error);
-    if (error)
-        throw std::runtime_error("Could not inspect the destination file.");
-    if (!exists)
-        return {};
-    auto size = std::filesystem::file_size(path);
-    if (size > 1000000000)
-        throw std::runtime_error("The file is too large to edit.");
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
-        throw std::runtime_error("Could not read the file for safe saving.");
-    FileBaseline result{std::string((size_t)size, '\0'), true};
-    if (size && !input.read(result.bytes.data(), (std::streamsize)size))
-        throw std::runtime_error("Could not read the complete file.");
+    FileBaseline result;
+    result.bytes = readFileBytes(path, result.stamp, nullptr, true);
+    result.exists = !result.stamp.missing();
     return result;
 }
 namespace {
 struct Line {
-    std::wstring text, ending;
+    std::wstring_view text, ending;
 };
-std::vector<Line> splitLines(std::wstring_view text) {
-    std::vector<Line> lines;
-    size_t at = 0;
-    while (at < text.size()) {
-        auto end = text.find_first_of(L"\r\n", at);
-        if (end == text.npos)
-            end = text.size();
-        size_t next = end;
-        if (next < text.size() && text[next++] == L'\r' && next < text.size() && text[next] == L'\n')
-            ++next;
-        lines.push_back(
-            {std::wstring(text.substr(at, end - at)), std::wstring(text.substr(end, next - end))});
-        at = next;
-    }
-    return lines;
+Line takeLine(std::wstring_view &text) {
+    auto end = text.find_first_of(L"\r\n");
+    if (end == text.npos)
+        return {std::exchange(text, {}), {}};
+    auto next = end + 1;
+    if (text[end] == L'\r' && next < text.size() && text[next] == L'\n')
+        ++next;
+    Line line{text.substr(0, end), text.substr(end, next - end)};
+    text.remove_prefix(next);
+    return line;
 }
-std::wstring restoreEndings(std::wstring_view text, const FileBaseline &original) {
-    auto before = splitLines(decode(original.bytes));
-    auto after = splitLines(editText(text));
-    std::map<std::wstring, std::vector<size_t>> matches;
-    size_t crlf = 0, lf = 0, cr = 0;
-    for (size_t i = 0; i < before.size(); ++i) {
-        matches[before[i].text].push_back(i);
-        if (before[i].ending == L"\r\n")
-            ++crlf;
-        else if (before[i].ending == L"\n")
-            ++lf;
-        else if (before[i].ending == L"\r")
-            ++cr;
+std::wstring restoreEndings(std::wstring_view text, std::wstring_view original) {
+    LineEndings endings(original);
+    auto fallback = endings.preferred();
+    if (!endings.mixed()) {
+        // The normal case needs no per-line allocations, hash table, or second
+        // decoding of the disk snapshot. Treat CRLF as a single input break.
+        if (fallback == L"\n")
+            return editText(text);
+        std::wstring out;
+        out.reserve(text.size() + (fallback.size() == 2 ? std::count(text.begin(), text.end(), L'\n') : 0));
+        while (!text.empty()) {
+            auto line = takeLine(text);
+            out.append(line.text);
+            if (!line.ending.empty())
+                out.append(fallback);
+        }
+        return out;
     }
-    std::wstring fallback = !original.exists || crlf >= std::max(lf, cr) ? L"\r\n" : lf >= cr ? L"\n" : L"\r";
+    // Preserve matched lines in mixed files, including repeated identical
+    // lines, in source order. The keys borrow the stable original text.
+    struct Match {
+        size_t ordinal;
+        std::wstring_view ending;
+    };
+    std::unordered_map<std::wstring_view, std::vector<Match>> matches;
+    size_t ordinal = 0;
+    while (!original.empty()) {
+        auto line = takeLine(original);
+        matches[line.text].push_back({ordinal++, line.ending});
+    }
     std::wstring out;
+    out.reserve(text.size() + endings.crlf);
     size_t cursor = 0;
-    for (auto &line : after) {
+    while (!text.empty()) {
+        auto line = takeLine(text);
         out += line.text;
         if (line.ending.empty())
-            continue;
+            break;
         auto found = matches.find(line.text);
-        const Line *old = nullptr;
+        auto ending = fallback;
         if (found != matches.end()) {
-            auto at = std::lower_bound(found->second.begin(), found->second.end(), cursor);
-            if (at != found->second.end()) {
-                old = &before[*at];
-                cursor = *at + 1;
+            auto &candidates = found->second;
+            auto at = std::lower_bound(candidates.begin(), candidates.end(), cursor,
+                                       [](const Match &m, size_t i) { return m.ordinal < i; });
+            if (at != candidates.end()) {
+                if (!at->ending.empty())
+                    ending = at->ending;
+                cursor = at->ordinal + 1;
             }
         }
-        out += old && !old->ending.empty() ? old->ending : fallback;
+        out += ending;
     }
     return out;
 }
-bool same(const FileBaseline &a, const FileBaseline &b) {
-    return a.exists == b.exists && a.bytes == b.bytes;
-}
+// Serialize the final compare-and-replace across local editor windows. Use
+// the file identity so spelling differences and hard links share a gate.
+// A new file uses non-replacing MoveFileEx, which already prevents races.
+class SaveGate {
+    HANDLE mutex = nullptr;
+
+  public:
+    explicit SaveGate(const FileBaseline &expected) {
+        if (!expected.exists)
+            return;
+        auto name = L"Local\\Voltura.Markdown.Save." + std::to_wstring(expected.stamp.volume) + L"." +
+                    std::to_wstring(expected.stamp.fileId);
+        mutex = CreateMutexW(nullptr, FALSE, name.c_str());
+        if (!mutex)
+            throw std::runtime_error("Could not coordinate this save with other windows.");
+        DWORD status = WaitForSingleObject(mutex, 5000);
+        if (status != WAIT_OBJECT_0 && status != WAIT_ABANDONED) {
+            CloseHandle(mutex);
+            throw std::runtime_error("Another window is still saving this file. Please retry.");
+        }
+    }
+    SaveGate(const SaveGate &) = delete;
+    SaveGate &operator=(const SaveGate &) = delete;
+    ~SaveGate() {
+        if (mutex) {
+            ReleaseMutex(mutex);
+            CloseHandle(mutex);
+        }
+    }
+};
+
+class DestinationCheck {
+    HANDLE file = INVALID_HANDLE_VALUE;
+
+  public:
+    DestinationCheck() = default;
+    DestinationCheck(const DestinationCheck &) = delete;
+    DestinationCheck &operator=(const DestinationCheck &) = delete;
+    ~DestinationCheck() {
+        if (file != INVALID_HANDLE_VALUE)
+            CloseHandle(file);
+    }
+
+    // Hold off in-place writers until the replacement finishes. Windows
+    // requires delete sharing for renames. Check identity again after reading.
+    bool matches(const std::filesystem::path &path, const FileBaseline &expected) {
+        file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            auto error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+                return !expected.exists;
+            throw std::runtime_error(
+                "Could not verify the destination. Check its permissions and open files.");
+        }
+        auto stamp = fileStamp(file);
+        if (stamp.error || !expected.exists || !expected.stamp.sameVersion(stamp) ||
+            stamp.size != expected.bytes.size())
+            return false;
+        // A metadata-only change is harmless after a complete byte comparison.
+        std::array<char, 64 * 1024> buffer;
+        for (size_t at = 0; at < expected.bytes.size();) {
+            DWORD n = (DWORD)std::min(buffer.size(), expected.bytes.size() - at), count = 0;
+            if (!ReadFile(file, buffer.data(), n, &count, nullptr) || count != n)
+                throw std::runtime_error("Could not verify the whole destination before saving.");
+            if (memcmp(expected.bytes.data() + at, buffer.data(), n) != 0)
+                return false;
+            at += n;
+        }
+        return fileStamp(path) == stamp;
+    }
+};
 } // namespace
 SaveResult saveDraft(const std::filesystem::path &path, std::wstring_view text, const FileBaseline &expected,
                      const FileBaseline &original, bool utf8) {
@@ -442,14 +519,26 @@ SaveResult saveDraft(const std::filesystem::path &path, std::wstring_view text, 
     bool ownsTemporary = false;
     HANDLE file = INVALID_HANDLE_VALUE;
     try {
-        if (!same(readBaseline(path), expected)) {
+        auto changed = [&](DestinationCheck &check) {
+            if (check.matches(path, expected))
+                return false;
+            // Offer an overwrite only after the competing version has been
+            // read successfully. A failed read cannot stand in for consent.
+            result.baseline = readBaseline(path);
             result.status = SaveResult::Conflict;
-            return result;
+            return true;
+        };
+        {
+            DestinationCheck initial;
+            if (changed(initial))
+                return result;
         }
         std::wstring encoding;
         auto originalText = decode(original.bytes, &encoding);
-        bool unchanged = original.exists && editText(originalText) == text;
-        auto source = unchanged ? originalText : restoreEndings(text, original);
+        bool unchanged = original.exists &&
+                         (originalText == text ||
+                          (originalText.find(L'\r') != originalText.npos && editText(originalText) == text));
+        auto source = unchanged ? std::move(originalText) : restoreEndings(text, originalText);
         std::string bytes;
         if (unchanged && !utf8)
             bytes = original.bytes;
@@ -475,8 +564,31 @@ SaveResult saveDraft(const std::filesystem::path &path, std::wstring_view text, 
         } else {
             if (!utf8 && original.bytes.starts_with("\xef\xbb\xbf"))
                 bytes = "\xef\xbb\xbf";
-            bytes += toUtf8(source);
+            if (!source.empty()) {
+                auto count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, source.data(),
+                                                 (int)source.size(), nullptr, 0, nullptr, nullptr);
+                if (!count)
+                    throw std::runtime_error("The draft contains an incomplete Unicode character.");
+                size_t prefix = bytes.size();
+                bytes.resize(prefix + count);
+                if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, source.data(), (int)source.size(),
+                                        bytes.data() + prefix, count, nullptr, nullptr) != count)
+                    throw std::runtime_error("Could not encode the complete draft as UTF-8.");
+            }
         }
+        // Prepare the result before the atomic replacement. There must be no
+        // fallible conversion or allocation between publication and success.
+        result.encoding = utf8 ? L"UTF-8" : std::move(encoding);
+        if (!utf8 && result.encoding == L"Windows ANSI fallback" && !unchanged) {
+            // Some ANSI byte sequences are also valid UTF-8. Reopening must
+            // produce the same characters the user sees, or offer conversion.
+            auto roundTrip = decode(bytes, &result.encoding);
+            if (roundTrip != source) {
+                result.status = SaveResult::NeedsUtf8;
+                return result;
+            }
+        }
+        result.sourceBuffer = std::make_shared<const std::wstring>(std::move(source));
         for (unsigned attempt = 0; attempt < 100; ++attempt) {
             temporary = path.parent_path() /
                         (L".vmd-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
@@ -503,10 +615,12 @@ SaveResult saveDraft(const std::filesystem::path &path, std::wstring_view text, 
             throw std::runtime_error("Could not flush the saved file.");
         CloseHandle(file);
         file = INVALID_HANDLE_VALUE;
-        if (!same(readBaseline(path), expected))
-            result.status = SaveResult::Conflict;
-        else {
-            result.stamp = fileStamp(temporary);
+        result.stamp = fileStamp(temporary);
+        if (result.stamp.error)
+            throw std::runtime_error("Could not verify the temporary file.");
+        SaveGate gate(expected);
+        DestinationCheck finalCheck;
+        if (!changed(finalCheck)) {
             BOOL replaced = expected.exists
                                 ? ReplaceFileW(path.c_str(), temporary.c_str(), nullptr, 0, nullptr, nullptr)
                                 : MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH);
@@ -515,7 +629,12 @@ SaveResult saveDraft(const std::filesystem::path &path, std::wstring_view text, 
                                          "and whether another app has locked it.");
             result.status = SaveResult::Saved;
             ownsTemporary = false;
-            result.baseline = {std::move(bytes), true};
+            // Atomic rename updates NTFS ChangeTime. Accept it only for the
+            // file we just wrote, so an immediate replacement stays visible.
+            auto installed = fileStamp(path);
+            if (installed.sameVersion(result.stamp))
+                result.stamp = installed;
+            result.baseline = {std::move(bytes), true, result.stamp};
         }
     } catch (const std::exception &e) {
         result.error = fromUtf8(e.what());
@@ -527,237 +646,4 @@ SaveResult saveDraft(const std::filesystem::path &path, std::wstring_view text, 
     return result;
 }
 
-std::vector<Diagnostic> validateDraft(const Document &doc, const std::atomic_bool &cancel) {
-    struct Validation {
-        const Document &doc;
-        const std::atomic_bool &cancel;
-        std::string bytes;
-        std::vector<Diagnostic> issues;
-        std::set<std::wstring> anchors;
-        std::map<std::filesystem::path, std::pair<bool, bool>> localTargets;
-        size_t omitted = 0;
-        std::exception_ptr error;
-        size_t position = 0;
-        bool code = false;
-        unsigned imageDepth = 0;
-        wchar_t fence = 0;
-        size_t fenceStart = 0, fenceLength = 0, codeEnd = 0;
-        void locate(const char *s, size_t n) {
-            auto address = (uintptr_t)s, base = (uintptr_t)bytes.data();
-            if (address >= base && address <= base + bytes.size() && n <= base + bytes.size() - address)
-                position = (size_t)(address - base);
-        }
-        void issue(size_t byte, size_t count, std::wstring message) {
-            if (issues.size() >= 500) {
-                ++omitted;
-                return;
-            }
-            issues.push_back({byte, count, 0, std::move(message)});
-        }
-        size_t lineStart(size_t at) const {
-            auto p = at ? bytes.rfind('\n', at - 1) : bytes.npos;
-            return p == bytes.npos ? 0 : p + 1;
-        }
-        void beginCode(MD_BLOCK_CODE_DETAIL &detail) {
-            code = true;
-            fence = detail.fence_char;
-            codeEnd = 0;
-            if (!fence)
-                return;
-            // A text callback can stop before an inline code span's closing delimiters.
-            // Block fences start on a later line, possibly after list/quote prefixes.
-            size_t at = std::min(position, bytes.size());
-            if (at && bytes[at - 1] != '\n') {
-                auto end = bytes.find('\n', at);
-                at = end == bytes.npos ? bytes.size() : end + 1;
-            }
-            fenceStart = bytes.npos;
-            while (at < bytes.size()) {
-                auto end = bytes.find('\n', at);
-                if (end == bytes.npos)
-                    end = bytes.size();
-                auto candidate = bytes.find(std::string(3, (char)fence), at);
-                if (candidate < end && bytes.find_first_not_of(" \t>+-*0123456789.)", at) == candidate) {
-                    fenceStart = candidate;
-                    break;
-                }
-                at = end == bytes.size() ? end : end + 1;
-            }
-            if (fenceStart == bytes.npos) {
-                fence = 0;
-                return;
-            }
-            fenceLength = 0;
-            while (fenceStart + fenceLength < bytes.size() && bytes[fenceStart + fenceLength] == fence)
-                ++fenceLength;
-        }
-        void endCode() {
-            if (fence) {
-                auto openingEnd = bytes.find('\n', fenceStart);
-                size_t candidate = codeEnd                    ? codeEnd
-                                   : openingEnd == bytes.npos ? bytes.size()
-                                                              : openingEnd + 1;
-                bool closed = false;
-                if (candidate < bytes.size()) {
-                    auto end = bytes.find('\n', candidate);
-                    if (end == bytes.npos)
-                        end = bytes.size();
-                    auto close = bytes.find(std::string(fenceLength, (char)fence), candidate);
-                    if (close < end) {
-                        auto trailing = close;
-                        while (trailing < end && bytes[trailing] == fence)
-                            ++trailing;
-                        closed = bytes.find_first_not_of(" \t\r", trailing) >= end;
-                        if (closed)
-                            position = end == bytes.size() ? end : end + 1;
-                    }
-                }
-                if (!closed)
-                    issue(fenceStart, fenceLength, L"Code fence has no closing fence.");
-            }
-            code = false;
-            fence = 0;
-        }
-        void link(const MD_ATTRIBUTE &attribute, bool image) {
-            auto previousPosition = position;
-            locate(attribute.raw_text, attribute.raw_size);
-            size_t location = position;
-            position = previousPosition;
-            std::wstring target;
-            for (size_t i = 0; attribute.substr_offsets[i] < attribute.size; ++i) {
-                auto part =
-                    fromUtf8(std::string_view(attribute.text + attribute.substr_offsets[i],
-                                              attribute.substr_offsets[i + 1] - attribute.substr_offsets[i]));
-                target += attribute.substr_types[i] == MD_TEXT_ENTITY ? entity(part) : part;
-            }
-            bool fragmentOnly = target.starts_with(L"#");
-            if (!fragmentOnly) {
-                auto fragment = target.find_first_of(L"#?");
-                if (fragment != target.npos)
-                    target.resize(fragment);
-            }
-            std::wstring decoded(target.size() + 1, L'\0');
-            DWORD size = (DWORD)decoded.size();
-            if (SUCCEEDED(UrlUnescapeW(target.data(), decoded.data(), &size, URL_UNESCAPE_AS_UTF8)))
-                target.assign(decoded.data(), size);
-            if (fragmentOnly) {
-                if (!image && target.size() > 1 && !anchors.contains(target.substr(1)))
-                    issue(location, attribute.raw_size, L"Heading link has no target: " + target);
-                return;
-            }
-            bool drivePath = target.size() >= 3 && iswalpha(target[0]) && target[1] == L':' &&
-                             (target[2] == L'/' || target[2] == L'\\');
-            if (target.empty() || target.starts_with(L"//") || target.starts_with(L"\\\\") ||
-                (!drivePath && target.find(L':') != target.npos))
-                return;
-            auto path = std::filesystem::path(target);
-            if (path.empty() || (path.is_relative() && doc.path.empty()))
-                return;
-            if (path.is_relative())
-                path = doc.path.parent_path() / path;
-            if (path.wstring().starts_with(L"\\\\"))
-                return;
-            auto root = path.root_path();
-            if (!root.empty() && GetDriveTypeW(root.c_str()) == DRIVE_REMOTE)
-                return;
-            auto [cached, inserted] = localTargets.try_emplace(path.lexically_normal());
-            if (inserted) {
-                std::error_code ec;
-                bool exists = std::filesystem::exists(path, ec);
-                cached->second = {exists, (bool)ec};
-            }
-            if (cancel.load())
-                return;
-            if (cached->second.second)
-                issue(location, attribute.raw_size, L"Could not check local target: " + target);
-            else if (!cached->second.first)
-                issue(location, attribute.raw_size, L"Local target does not exist: " + target);
-        }
-    } state{doc, cancel, toUtf8(doc.source)};
-    visitBlocks(doc.blocks, [&](const Block &block) {
-        if (block.anchor)
-            state.anchors.insert(*block.anchor);
-        return true;
-    });
-    MD_PARSER parser{};
-    parser.flags = MD_DIALECT_GITHUB;
-    // All C callbacks contain exceptions so they cannot unwind through the C parser.
-    parser.enter_block = [](MD_BLOCKTYPE type, void *detail, void *data) -> int {
-        auto &v = *(Validation *)data;
-        if (v.cancel.load())
-            return 1;
-        try {
-            if (type == MD_BLOCK_CODE)
-                v.beginCode(*(MD_BLOCK_CODE_DETAIL *)detail);
-        } catch (...) {
-            v.error = std::current_exception();
-            return 1;
-        }
-        return 0;
-    };
-    parser.leave_block = [](MD_BLOCKTYPE type, void *, void *data) -> int {
-        auto &v = *(Validation *)data;
-        try {
-            if (type == MD_BLOCK_CODE)
-                v.endCode();
-        } catch (...) {
-            v.error = std::current_exception();
-            return 1;
-        }
-        return v.cancel.load() ? 1 : 0;
-    };
-    parser.enter_span = [](MD_SPANTYPE type, void *detail, void *data) -> int {
-        auto &v = *(Validation *)data;
-        if (v.cancel.load())
-            return 1;
-        try {
-            if (type == MD_SPAN_A && !v.imageDepth)
-                v.link(((MD_SPAN_A_DETAIL *)detail)->href, false);
-            if (type == MD_SPAN_IMG) {
-                if (!v.imageDepth)
-                    v.link(((MD_SPAN_IMG_DETAIL *)detail)->src, true);
-                ++v.imageDepth;
-            }
-        } catch (...) {
-            v.error = std::current_exception();
-            return 1;
-        }
-        return 0;
-    };
-    parser.leave_span = [](MD_SPANTYPE type, void *, void *data) {
-        auto &v = *(Validation *)data;
-        if (type == MD_SPAN_IMG)
-            --v.imageDepth;
-        return v.cancel.load() ? 1 : 0;
-    };
-    parser.text = [](MD_TEXTTYPE, const char *text, MD_SIZE size, void *data) -> int {
-        auto &v = *(Validation *)data;
-        v.locate(text, size);
-        v.position += size;
-        if (v.code)
-            v.codeEnd = v.position;
-        return v.cancel.load() ? 1 : 0;
-    };
-    md_parse(state.bytes.data(), (MD_SIZE)state.bytes.size(), &parser, &state);
-    if (state.error)
-        std::rethrow_exception(state.error);
-    std::sort(state.issues.begin(), state.issues.end(), [](auto &a, auto &b) { return a.offset < b.offset; });
-    size_t byte = 0, offset = 0, line = 1;
-    for (auto &issue : state.issues) {
-        while (byte < issue.offset && byte < state.bytes.size()) {
-            unsigned char c = (unsigned char)state.bytes[byte++];
-            if (c == '\n')
-                ++line;
-            if ((c & 0xc0) != 0x80)
-                offset += c >= 0xf0 ? 2 : 1;
-        }
-        issue.length = fromUtf8(std::string_view(state.bytes).substr(issue.offset, issue.length)).size();
-        issue.offset = offset;
-        issue.line = line;
-    }
-    if (state.omitted)
-        state.issues.push_back(
-            {0, 0, 1, std::to_wstring(state.omitted) + L" additional warnings; showing the first 500."});
-    return std::move(state.issues);
-}
 } // namespace vm

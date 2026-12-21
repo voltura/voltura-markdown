@@ -85,7 +85,7 @@ inline void bugRegressions(const std::filesystem::path &folder) {
     doc = parse(L"[download](?download=1)");
     doc.path = folder / L"source.md";
     html = exportHtml(doc);
-    auto rebased = rebaseLocalLinks(doc.source, doc.path, folder / L"sub/copy.md");
+    auto rebased = rebaseLocalLinks(doc.source(), doc.path, folder / L"sub/copy.md");
     check(html.find("source.md?download=1") != html.npos && rebased == L"[download](../source.md?download=1)",
           "query-only local links keep referring to the source document");
     std::wstring encoding;

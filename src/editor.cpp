@@ -1,5 +1,8 @@
 #include "editor.h"
+#include "background.h"
 #include "dialog-theme.h"
+#include "picker.h"
+#include "writing-stats.h"
 #include <algorithm>
 #include <commctrl.h>
 #include <commdlg.h>
@@ -41,15 +44,19 @@ class ChromePaint {
             SetViewportOrgEx(memory, -rect.left, -rect.top, nullptr);
         }
     }
-    HDC dc() const { return previous ? memory : destination; }
+    HDC dc() const {
+        return previous ? memory : destination;
+    }
     ~ChromePaint() {
         if (previous) {
             BitBlt(destination, bounds.left, bounds.top, bounds.right - bounds.left,
                    bounds.bottom - bounds.top, memory, bounds.left, bounds.top, SRCCOPY);
             SelectObject(memory, previous);
         }
-        if (bitmap) DeleteObject(bitmap);
-        if (memory) DeleteDC(memory);
+        if (bitmap)
+            DeleteObject(bitmap);
+        if (memory)
+            DeleteDC(memory);
     }
 };
 std::optional<CHARRANGE> sourceParagraph(HWND input, LONG at) {
@@ -69,14 +76,14 @@ std::optional<CHARRANGE> sourceParagraph(HWND input, LONG at) {
 }
 constexpr unsigned Save = 1, Preview = 2, Finish = 3, Heading = 4, BoldAction = 5, ItalicAction = 6, Link = 7,
                    MoreInsert = 8, Warnings = 9, Overflow = 10, UnderlineAction = 11, Live = 12, Code = 13,
-                   List = 14, ImageAction = 15;
-constexpr size_t toolbarOrder[] = {0, 1, 11, 2, 3, 4, 5, 10, 6, 12, 13, 14, 7, 8};
-const wchar_t *labels[] = {L"Save",      L"Preview", L"View mode", L"Heading",  L"Bold",
-                           L"Italic",    L"Link",    L"Insert",    L"Warnings", L"More…",
-                           L"Underline", L"Live",    L"Code",      L"List",     L"Image"};
+                   List = 14, ImageAction = 15, Recover = 16, Source = 17;
+constexpr size_t toolbarOrder[] = {0, 15, 16, 11, 1, 2, 3, 4, 5, 10, 6, 12, 13, 14, 7, 8};
+const wchar_t *labels[] = {L"Save", L"Preview", L"Read",     L"Heading",  L"Bold",      L"Italic",
+                           L"Link", L"Insert",  L"Warnings", L"More…",    L"Underline", L"Split",
+                           L"Code", L"List",    L"Image",    L"Recover…", L"Source"};
 const wchar_t *tips[] = {L"Save (Ctrl+S)",
                          L"Toggle source / preview (Ctrl+Shift+V)",
-                         L"Switch to view mode",
+                         L"Return to the read-only document",
                          L"Heading level (Ctrl+Shift+1–6; Ctrl+Shift+0 for normal text)",
                          L"Bold (Ctrl+B)",
                          L"Italic (Ctrl+I)",
@@ -85,10 +92,12 @@ const wchar_t *tips[] = {L"Save (Ctrl+S)",
                          L"Show validation warnings",
                          L"More editing actions",
                          L"Underline (Ctrl+U)",
-                         L"Toggle live formatted preview (Ctrl+Shift+L)",
+                         L"Split source and live preview (Ctrl+Shift+L)",
                          L"Insert fenced code block (Ctrl+Shift+C)",
                          L"Bulleted, numbered, or task list",
-                         L"Insert image (Ctrl+Shift+I)"};
+                         L"Insert image (Ctrl+Shift+I)",
+                         L"Recover a draft from a previous session (Ctrl+Shift+R)",
+                         L"Show only the Markdown source"};
 std::wstring windowText(HWND window) {
     int count = GetWindowTextLengthW(window);
     std::wstring result((size_t)count + 1, L'\0');
@@ -123,10 +132,10 @@ INT_PTR CALLBACK fieldProc(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
     if (!fields)
         return FALSE;
     if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT) {
-        SetTextColor((HDC)wp, fields->dark ? RGB(229, 233, 240) : RGB(32, 41, 56));
+        SetTextColor((HDC)wp, nativeColors(fields->dark).text);
         bool input = msg == WM_CTLCOLOREDIT;
-        SetBkColor((HDC)wp, input ? (fields->dark ? RGB(28, 34, 45) : RGB(255, 255, 255))
-                                 : (fields->dark ? RGB(16, 19, 25) : RGB(250, 251, 253)));
+        SetBkColor((HDC)wp,
+                   input ? (nativeColors(fields->dark).panel) : (nativeColors(fields->dark).background));
         return (INT_PTR)(input ? fields->inputBrush : fields->brush);
     }
     if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
@@ -145,9 +154,8 @@ INT_PTR CALLBACK fieldProc(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
             GetWindowRect(GetDlgItem(dialog, id), &rect);
             MapWindowPoints(nullptr, dialog, (POINT *)&rect, 2);
             InflateRect(&rect, px(10), px(7));
-            SetDCPenColor(dc, GetFocus() == GetDlgItem(dialog, id)
-                                 ? (fields->dark ? RGB(144, 185, 255) : RGB(39, 95, 199))
-                                 : (fields->dark ? RGB(48, 58, 73) : RGB(220, 226, 235)));
+            SetDCPenColor(dc, GetFocus() == GetDlgItem(dialog, id) ? (nativeColors(fields->dark).accent)
+                                                                   : (nativeColors(fields->dark).border));
             RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, px(8), px(8));
         }
         RestoreDC(dc, saved);
@@ -167,19 +175,26 @@ INT_PTR CALLBACK fieldProc(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
         bool pressed = (draw->uItemState & CDIS_SELECTED) != 0;
         bool hot = (draw->uItemState & CDIS_HOT) != 0;
         bool focus = (draw->uItemState & CDIS_FOCUS) != 0;
-        auto fill = primary ? (pressed ? RGB(32, 78, 163) : hot ? RGB(52, 111, 220) : RGB(39, 95, 199))
-                            : fields->dark ? (pressed ? RGB(48, 65, 90) : hot ? RGB(46, 59, 78) : RGB(28, 34, 45))
-                                           : (pressed ? RGB(209, 223, 248) : hot ? RGB(230, 237, 250) : RGB(255, 255, 255));
+        auto &colors = nativeColors(fields->dark);
+        auto fill = primary   ? (contrastMode ? GetSysColor(COLOR_HIGHLIGHT)
+                                 : pressed    ? RGB(32, 78, 163)
+                                 : hot        ? RGB(52, 111, 220)
+                                              : RGB(39, 95, 199))
+                    : pressed ? colors.pressed
+                    : hot     ? colors.hover
+                              : colors.panel;
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(DC_PEN));
         SetDCBrushColor(dc, fill);
-        SetDCPenColor(dc, focus ? (fields->dark ? RGB(144, 185, 255) : RGB(39, 95, 199))
-                                : primary ? fill : fields->dark ? RGB(48, 58, 73) : RGB(220, 226, 235));
+        SetDCPenColor(dc, focus     ? (nativeColors(fields->dark).accent)
+                          : primary ? fill
+                                    : nativeColors(fields->dark).border);
         int radius = MulDiv(8, GetDpiForWindow(dialog), 96);
         RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
         SelectObject(dc, (HFONT)SendMessageW(draw->hdr.hwndFrom, WM_GETFONT, 0, 0));
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, primary ? RGB(255, 255, 255) : fields->dark ? RGB(229, 233, 240) : RGB(32, 41, 56));
+        SetTextColor(dc, primary ? (contrastMode ? GetSysColor(COLOR_HIGHLIGHTTEXT) : RGB(255, 255, 255))
+                                 : colors.text);
         auto text = windowText(draw->hdr.hwndFrom);
         DrawTextW(dc, text.c_str(), (int)text.size(), &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         if (focus && !(SendMessageW(draw->hdr.hwndFrom, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
@@ -294,8 +309,8 @@ bool prompt(HWND owner, Fields &fields) {
     control(WS_TABSTOP | BS_PUSHBUTTON, 220, 128, 64, 22, IDCANCEL, 0x80, L"Cancel");
     // The last static supplies screen readers with the selected row-count convention.
     control(0, 16, 101, 268, 16, 103, 0x82, fields.numbers ? L"A header row is added automatically." : L"");
-    fields.brush = CreateSolidBrush(fields.dark ? RGB(16, 19, 25) : RGB(250, 251, 253));
-    fields.inputBrush = CreateSolidBrush(fields.dark ? RGB(28, 34, 45) : RGB(255, 255, 255));
+    fields.brush = CreateSolidBrush(nativeColors(fields.dark).background);
+    fields.inputBrush = CreateSolidBrush(nativeColors(fields.dark).panel);
     DialogThemeScope theme;
     auto result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), (DLGTEMPLATE *)words.data(), owner,
                                           fieldProc, (LPARAM)&fields);
@@ -304,40 +319,45 @@ bool prompt(HWND owner, Fields &fields) {
     return result == IDOK;
 }
 } // namespace
-struct Editor::Job {
+struct Editor::Job : DraftModel {
     enum Kind { Initialize, Validate, Write } kind = Validate;
     std::atomic_bool done = false, cancel = false;
     uint64_t revision = 0;
-    std::shared_ptr<Document> document;
     std::vector<Diagnostic> diagnostics;
     FileBaseline baseline;
     SaveResult saved;
+    bool reusePreview = false;
+    std::optional<FileBaseline> approved;
     std::wstring error;
-    std::vector<HeadingEntry> headings;
-    std::vector<FencePoint> fences;
-    std::wstring fenceSource;
 };
-struct Editor::Auxiliary {
-    enum Kind { Image, Export, Reload, Recover, Restore, ReplaceAll } kind;
+struct Editor::Auxiliary : DraftModel {
+    enum Kind { Image, Export, Reload, Recover, Restore, ReplaceAll, Statistics } kind;
     std::atomic_bool done = false, cancel = false;
     uint64_t revision = 0;
     std::filesystem::path path;
     std::wstring error;
     std::wstring text;
-    std::shared_ptr<Document> document;
     bool changed = false, print = false;
     FileBaseline baseline;
     FileStamp stamp;
     std::vector<DraftRecovery::Draft> drafts;
     std::mutex printerMutex;
     HDC printer = nullptr;
+    ~Auxiliary() {
+        if (printer)
+            DeleteDC(printer);
+        if (kind == Image && cancel && !path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    }
 };
 Editor::Editor(HWND parent, const Document &document, bool isDark, unsigned scale, bool newFile)
     : owner(parent), filePath(document.path) {
     try {
         dark = isDark;
         dpi = scale;
-        if (document.source.find(L'\0') != document.source.npos)
+        if (document.source().find(L'\0') != document.source().npos)
             throw std::runtime_error("This document contains null characters and cannot be edited safely. It "
                                      "remains available in reading mode.");
         richEdit = LoadLibraryW(L"Msftedit.dll");
@@ -371,7 +391,9 @@ Editor::Editor(HWND parent, const Document &document, bool isDark, unsigned scal
         SetWindowTheme(input, L"", L"");
         tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP, 0, 0, 0,
                                   0, panel, nullptr, cls.hInstance, nullptr);
-        for (size_t i = 0; i < buttons.size(); ++i) {
+        // Create controls in visual order so Tab traversal follows the toolbar.
+        for (size_t pos = 0; pos <= std::size(toolbarOrder); ++pos) {
+            auto i = pos == std::size(toolbarOrder) ? (size_t)Overflow - 1 : toolbarOrder[pos];
             buttons[i] =
                 CreateWindowW(L"BUTTON", labels[i], WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0,
                               1, 1, panel, (HMENU)(i + 1), cls.hInstance, nullptr);
@@ -390,24 +412,17 @@ Editor::Editor(HWND parent, const Document &document, bool isDark, unsigned scal
         SetWindowSubclass(warningList, inputProc, 1, (DWORD_PTR)this);
         SetWindowRgn(warningList, CreateRectRgn(0, 0, 0, 0), FALSE);
         SetWindowTheme(warningList, L"", L"");
-        cachedText = baselineText = editText(document.source);
+        cachedText = baselineText = editText(document.source());
         resetCapture();
-        updating = true;
-        SETTEXTEX set{ST_DEFAULT, 1200};
-        SendMessageW(input, EM_SETTEXTEX, (WPARAM)&set, (LPARAM)cachedText.c_str());
-        SendMessageW(input, EM_EMPTYUNDOBUFFER, 0, 0);
-        updating = false;
+        setSourceText(cachedText);
         theme(isDark, scale);
         RECT client{};
         GetClientRect(owner, &client);
         live = client.right >= MulDiv(1000, dpi, 96);
-        SetWindowTextW(buttons[11], live ? L"Live: on" : L"Live");
+        refreshModes();
         SetTimer(panel, 1, 40, nullptr);
+        SetTimer(panel, 6, 600, nullptr);
         findMessage = RegisterWindowMessageW(FINDMSGSTRINGW);
-        try {
-            recovery = std::make_shared<DraftRecovery>();
-        } catch (...) {
-        }
         needsFirstSave = newFile && !filePath.empty();
         if (filePath.empty() || newFile) {
             ready = true;
@@ -419,21 +434,17 @@ Editor::Editor(HWND parent, const Document &document, bool isDark, unsigned scal
             auto result = job;
             auto path = filePath;
             auto expected = baselineText;
-            std::thread([result, path, expected = std::move(expected)] {
-                try {
-                    result->baseline = readBaseline(path);
-                    if (!result->baseline.exists || editText(decode(result->baseline.bytes)) != expected)
-                        result->error = L"The file changed since it was opened. Reload it before editing.";
-                } catch (const std::exception &e) {
-                    result->error = fromUtf8(e.what());
-                }
-                result->done.store(true, std::memory_order_release);
-            }).detach();
+            startJob(result, [result, path, expected = std::move(expected)] {
+                result->baseline = readBaseline(path);
+                if (!result->baseline.exists || editText(decode(result->baseline.bytes)) != expected)
+                    result->error = L"The file changed since it was opened. Reload it before editing.";
+            });
         }
         title();
     } catch (...) {
         if (panel)
             DestroyWindow(panel);
+        releaseStyles();
         if (font)
             DeleteObject(font);
         if (mono)
@@ -455,20 +466,19 @@ Editor::~Editor() {
     if (recovery) {
         recovery->clear(true);
     }
-    for (auto &state : retiredRecovery)
-        state->clear(true);
+    for (auto &weak : retiredRecovery)
+        if (auto state = weak.lock())
+            state->clear(true);
     if (auxiliary) {
         auxiliary->cancel = true;
-        if (auxiliary->kind == Auxiliary::Image && auxiliary->done.load(std::memory_order_acquire) &&
-            !auxiliary->path.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(auxiliary->path, ec);
-        }
     }
     if (job)
         job->cancel.store(true);
+    if (validationJob)
+        validationJob->cancel.store(true);
     if (panel)
         DestroyWindow(panel);
+    releaseStyles();
     if (font)
         DeleteObject(font);
     if (mono)
@@ -478,7 +488,13 @@ Editor::~Editor() {
     if (richEdit)
         FreeLibrary(richEdit);
 }
+void Editor::releaseStyles() {
+    for (auto &style : styleFonts)
+        if (style)
+            DeleteObject(std::exchange(style, nullptr));
+}
 void Editor::theme(bool isDark, unsigned scale) {
+    releaseStyles();
     bool previousUpdating = updating;
     updating = true;
     Microsoft::WRL::ComPtr<IRichEditOle> ole;
@@ -501,11 +517,11 @@ void Editor::theme(bool isDark, unsigned scale) {
     }
     SendMessageW(warningList, WM_SETFONT, (WPARAM)font, TRUE);
     SendMessageW(input, WM_SETFONT, (WPARAM)mono, TRUE);
-    SendMessageW(input, EM_SETBKGNDCOLOR, 0, dark ? RGB(16, 19, 25) : RGB(250, 251, 253));
+    SendMessageW(input, EM_SETBKGNDCOLOR, 0, nativeColors(dark).background);
     CHARFORMAT2W format{sizeof(format)};
     format.dwMask = CFM_COLOR | CFM_BACKCOLOR;
-    format.crBackColor = dark ? RGB(16, 19, 25) : RGB(250, 251, 253);
-    format.crTextColor = dark ? RGB(229, 233, 240) : RGB(32, 41, 56);
+    format.crBackColor = nativeColors(dark).background;
+    format.crTextColor = nativeColors(dark).text;
     SendMessageW(input, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&format);
     if (previousFont)
         DeleteObject(previousFont);
@@ -513,7 +529,7 @@ void Editor::theme(bool isDark, unsigned scale) {
         DeleteObject(previousMono);
     if (background)
         DeleteObject(background);
-    background = CreateSolidBrush(dark ? RGB(16, 19, 25) : RGB(250, 251, 253));
+    background = CreateSolidBrush(nativeColors(dark).background);
     dialogDark = dark;
     if (findDialog)
         themeDialog(findDialog, dark);
@@ -525,7 +541,7 @@ void Editor::theme(bool isDark, unsigned scale) {
     SetTimer(panel, 5, 150, nullptr);
 }
 int Editor::headerHeight() const {
-    return MulDiv(expanded ? 150 : 42, dpi, 96);
+    return MulDiv(expanded ? 48 + warningRows * 21 : 42, dpi, 96);
 }
 int Editor::splitPosition(int width, int height) const {
     bool vertical = width >= MulDiv(1000, dpi, 96);
@@ -536,7 +552,8 @@ int Editor::splitPosition(int width, int height) const {
 }
 RECT Editor::splitBounds() const {
     RECT r{};
-    if (!live || preview) return r;
+    if (!live || preview)
+        return r;
     GetClientRect(panel, &r);
     int middle = splitPosition(r.right, r.bottom), half = MulDiv(4, dpi, 96);
     if (r.right >= MulDiv(1000, dpi, 96))
@@ -545,7 +562,8 @@ RECT Editor::splitBounds() const {
 }
 RECT Editor::splitMargin() const {
     auto margin = splitBounds();
-    if (IsRectEmpty(&margin)) return margin;
+    if (IsRectEmpty(&margin))
+        return margin;
     RECT source{}, panelBounds{};
     GetWindowRect(input, &source);
     MapWindowPoints(nullptr, panel, (POINT *)&source, 2);
@@ -558,7 +576,8 @@ RECT Editor::splitMargin() const {
 }
 void Editor::paintSplit(HDC target) const {
     auto bounds = splitBounds();
-    if (IsRectEmpty(&bounds)) return;
+    if (IsRectEmpty(&bounds))
+        return;
     RECT panelBounds{};
     GetClientRect(panel, &panelBounds);
     bool vertical = panelBounds.right >= MulDiv(1000, dpi, 96);
@@ -572,9 +591,11 @@ void Editor::paintSplit(HDC target) const {
                      GetScrollInfo(input, vertical ? SB_VERT : SB_HORZ, &info) &&
                      info.nMax - info.nMin + 1 > (int)info.nPage;
     std::array<int64_t, 7> key{bounds.left, bounds.top, bounds.right, bounds.bottom, dark, scrollbar, dpi};
-    if (!target && paintedSplit == key) return;
+    if (!target && paintedSplit == key)
+        return;
     HDC destination = target ? target : GetDC(panel);
-    if (!destination) return;
+    if (!destination)
+        return;
     {
         // The native scrollbar ends before the grip's hit area. Own the whole
         // intervening margin so no document pixels survive a move/no-erase paint.
@@ -583,14 +604,14 @@ void Editor::paintSplit(HDC target) const {
         auto dc = buffered.dc();
         FillRect(dc, &margin, background);
         int x = (bounds.left + bounds.right) / 2, y = (bounds.top + bounds.bottom) / 2;
-        auto border = CreateSolidBrush(dark ? RGB(48, 58, 73) : RGB(220, 226, 235));
+        auto border = CreateSolidBrush(nativeColors(dark).border);
         if (!scrollbar) {
             RECT line = vertical ? RECT{x, bounds.top, x + thickness, bounds.bottom}
                                  : RECT{bounds.left, y, bounds.right, y + thickness};
             FillRect(dc, &line, border);
         }
         DeleteObject(border);
-        auto grip = CreateSolidBrush(dark ? RGB(146, 158, 175) : RGB(102, 117, 138));
+        auto grip = CreateSolidBrush(nativeColors(dark).muted);
         for (int i = -1; i <= 1; ++i) {
             int offset = MulDiv(i * 5, dpi, 96), size = std::max(2, MulDiv(2, dpi, 96));
             RECT dot = vertical ? RECT{x - size / 2, y + offset, x - size / 2 + size, y + offset + size}
@@ -600,7 +621,8 @@ void Editor::paintSplit(HDC target) const {
         DeleteObject(grip);
     }
     paintedSplit = key;
-    if (!target) ReleaseDC(panel, destination);
+    if (!target)
+        ReleaseDC(panel, destination);
 }
 RECT Editor::previewBounds(int top) const {
     RECT r;
@@ -628,6 +650,10 @@ void Editor::position(int top) {
     if (!preview && restoreScroll) {
         SendMessageW(input, EM_SETSCROLLPOS, 0, (LPARAM)&sourceScroll);
         restoreScroll = false;
+    }
+    if (!preview && revealSource) {
+        revealSource = false;
+        SendMessageW(input, EM_SCROLLCARET, 0, 0);
     }
 }
 void Editor::layout() {
@@ -660,7 +686,14 @@ void Editor::layout() {
     hiddenFrom = std::size(toolbarOrder);
     for (size_t order = 0; order < std::size(toolbarOrder); ++order) {
         size_t i = toolbarOrder[order];
-        int width = px(i == 8 ? 130 : i == 2 ? 100 : i == 1 || i == 3 || i == 10 ? 78 : 60);
+        if (i == Recover - 1 && !recoveryAvailable) {
+            ShowWindow(buttons[i], SW_HIDE);
+            continue;
+        }
+        constexpr int widths[] = {52, 72, 50, 76, 32, 32, 46, 60, 106, 68, 32, 52, 50, 44, 58, 84, 66};
+        int width = px(widths[i]);
+        if (i == Source - 1 || i == Heading - 1 || i == Warnings - 1)
+            x += px(6);
         if (x + width > r.right - reserve) {
             hiddenFrom = order;
             break;
@@ -671,10 +704,10 @@ void Editor::layout() {
     }
     for (size_t order = hiddenFrom; order < std::size(toolbarOrder); ++order)
         ShowWindow(buttons[toolbarOrder[order]], SW_HIDE);
-    ShowWindow(buttons[9], hiddenFrom < std::size(toolbarOrder) ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(buttons[9], SW_SHOWNA);
     positionControl(buttons[9], std::min<LONG>(x, std::max(0L, r.right - reserve)), y, reserve - px(4), h);
     ShowWindow(warningList, expanded ? SW_SHOWNA : SW_HIDE);
-    positionControl(warningList, px(8), px(42), std::max(1L, r.right - px(16)), px(102));
+    positionControl(warningList, px(8), px(42), std::max(1L, r.right - px(16)), px(warningRows * 21));
     int sourceWidth = std::max(1L, r.right - px(24));
     int sourceHeight = std::max(1L, r.bottom - headerHeight() - px(8));
     if (live) {
@@ -689,8 +722,7 @@ void Editor::layout() {
     // Reserve a stable gutter, with enough digits for even one-character lines.
     int gutter = px(12 + 8 * (int)std::max<size_t>(4, std::to_wstring(liveLength + 1).size()));
     sourceWidth = std::max(1, sourceWidth - gutter);
-    RECT next{px(12) + gutter, headerHeight(), px(12) + gutter + sourceWidth,
-              headerHeight() + sourceHeight};
+    RECT next{px(12) + gutter, headerHeight(), px(12) + gutter + sourceWidth, headerHeight() + sourceHeight};
     if (sourceWrapped != live) {
         // Wrap only the split source pane. Reflow is a view change, not an edit,
         // and must not run again on each live-preview refresh.
@@ -701,8 +733,7 @@ void Editor::layout() {
         SendMessageW(input, EM_SETTARGETDEVICE, 0, live ? 0 : 1);
         sourceWrapped = live;
         LONG line = (LONG)SendMessageW(input, EM_EXLINEFROMCHAR, 0, anchor);
-        SendMessageW(input, EM_LINESCROLL, 0,
-                     line - SendMessageW(input, EM_GETFIRSTVISIBLELINE, 0, 0));
+        SendMessageW(input, EM_LINESCROLL, 0, line - SendMessageW(input, EM_GETFIRSTVISIBLELINE, 0, 0));
         syncing = previousSyncing;
     }
     if (!EqualRect(&sourceBounds, &next)) {
@@ -719,9 +750,17 @@ void Editor::layout() {
     paintScrollbars(input);
     paintScrollbars(warningList);
 }
-void Editor::title() {
-    auto name = filePath.empty() ? L"Untitled" : filePath.filename().wstring();
-    SetWindowTextW(owner, (name + (modified() ? L" *" : L"") + L" — Voltura Markdown").c_str());
+void Editor::title(bool restore) {
+    // The header can paint many times per revision. Resolve the saved-text
+    // comparison on a capture or state transition, never during a paint.
+    std::wstring next = filePath.empty() ? L"Untitled" : filePath.filename().wstring();
+    if (modified())
+        next += L" *";
+    if (displayTitle == next && !restore)
+        return;
+    displayTitle = std::move(next);
+    if (GetWindowLongPtrW(panel, GWL_STYLE) & WS_VISIBLE)
+        SetWindowTextW(owner, (displayTitle + L" — Voltura Markdown").c_str());
 }
 bool Editor::modified() const {
     return needsFirstSave || !textCurrent || cachedText != baselineText;
@@ -734,9 +773,11 @@ bool Editor::busy() const {
 void Editor::changed() {
     if (updating)
         return;
-    searchResults.reset(); searchMarkerRows.clear(); activeSearch = UINT32_MAX;
+    searchResults.reset();
+    searchMarkerRows.clear();
+    activeSearch = UINT32_MAX;
     clearFindHighlights();
-    textCurrent = false;
+    bool firstChange = std::exchange(textCurrent, false);
     if (!localMutation)
         fullCapture = true;
     checkDue = false;
@@ -744,15 +785,79 @@ void Editor::changed() {
     dirtyFrom = std::min(dirtyFrom, changeFrom == SIZE_MAX ? 0 : changeFrom);
     if (job && job->kind == Job::Validate)
         job->cancel.store(true);
+    if (validationJob)
+        validationJob->cancel.store(true);
     SetTimer(panel, 2, 400, nullptr);
     if (!checkpointScheduled) {
         SetTimer(panel, 3, 2000, nullptr);
         checkpointScheduled = true;
     }
     SetTimer(panel, 5, 600, nullptr);
-    SetWindowTextW(buttons[8], L"Checking…");
-    title();
+    if (firstChange) {
+        if (windowText(buttons[8]) != L"Checking…")
+            SetWindowTextW(buttons[8], L"Checking…");
+        title();
+    }
     SendMessageW(owner, EditorChanged, 0, 0);
+}
+static LRESULT sourceLength(HWND input) {
+    GETTEXTLENGTHEX length{GTL_NUMCHARS | GTL_PRECISE, 1200};
+    return SendMessageW(input, EM_GETTEXTLENGTHEX, (WPARAM)&length, 0);
+}
+void Editor::setSourceText(const std::wstring &text) {
+    // At these boundaries input is LF-normalized and has the same number
+    // of UTF-16 units as the CR-separated text inside Rich Edit.
+    if (text.size() > (size_t)SendMessageW(input, EM_GETLIMITTEXT, 0, 0))
+        throw std::runtime_error("This document exceeds the editor's size limit.");
+    auto assign = [&](const std::wstring &value) {
+        SETTEXTEX set{ST_DEFAULT, 1200};
+        return SendMessageW(input, EM_SETTEXTEX, (WPARAM)&set, (LPARAM)value.c_str()) == 1 &&
+               sourceLength(input) == (LRESULT)value.size();
+    };
+    updating = true;
+    bool complete = assign(text);
+    if (!complete && (&text == &cachedText || !assign(cachedText))) {
+        // Keep the last complete snapshot available to Save As.
+        SendMessageW(input, EM_SETREADONLY, TRUE, 0);
+    }
+    if (complete)
+        SendMessageW(input, EM_EMPTYUNDOBUFFER, 0, 0);
+    updating = false;
+    if (!complete)
+        throw std::runtime_error("Windows could not load the complete text into the editor.");
+}
+// Save As can rebase relative links. Keep it one undoable edit and confirm
+// Windows accepted the entire new source before marking the draft clean.
+bool Editor::applySavedSource(const std::wstring &text) {
+    CHARRANGE selection;
+    SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&selection);
+    CHARRANGE all{0, -1};
+    updating = true;
+    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&all);
+    SendMessageW(input, EM_STOPGROUPTYPING, 0, 0);
+    SendMessageW(input, EM_REPLACESEL, TRUE, (LPARAM)text.c_str());
+    SendMessageW(input, EM_STOPGROUPTYPING, 0, 0);
+    updating = false;
+    // A refused replacement can leave the entire old draft selected. Its
+    // length alone cannot distinguish paths like ../old/a and ../new/a.
+    CHARRANGE inserted{};
+    SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&inserted);
+    const auto expected = (LONG)text.size();
+    bool complete =
+        inserted.cpMin == expected && inserted.cpMax == expected && sourceLength(input) == expected;
+    if (!complete) {
+        try {
+            setSourceText(cachedText);
+        } catch (const std::exception &) {
+            // The complete draft is still cached and can be saved elsewhere.
+            SendMessageW(input, EM_SETREADONLY, TRUE, 0);
+        }
+    }
+    auto size = (LONG)(complete ? text.size() : cachedText.size());
+    selection.cpMin = std::min(selection.cpMin, size);
+    selection.cpMax = std::min(selection.cpMax, size);
+    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&selection);
+    return complete;
 }
 void Editor::captureText() {
     if (textCurrent)
@@ -762,24 +867,28 @@ void Editor::captureText() {
         size_t end = liveLength - keptSuffix;
         std::wstring changed(end - keptPrefix + 1, L'\0');
         TEXTRANGEW range{{(LONG)keptPrefix, (LONG)end}, changed.data()};
-        auto count = (size_t)SendMessageW(input, EM_GETTEXTRANGE, 0, (LPARAM)&range);
-        changed.resize(count);
-        auto normalized = editText(changed);
-        if (normalized.size() == end - keptPrefix) {
-            cachedText.replace(keptPrefix, cachedText.size() - keptPrefix - keptSuffix, normalized);
+        auto count = end == keptPrefix ? 0u : (size_t)SendMessageW(input, EM_GETTEXTRANGE, 0, (LPARAM)&range);
+        if (count == end - keptPrefix) {
+            changed.resize(count);
+            std::replace(changed.begin(), changed.end(), L'\r', L'\n');
+            cachedText.replace(keptPrefix, cachedText.size() - keptPrefix - keptSuffix, changed);
             textCurrent = true;
             resetCapture();
             title();
             return;
         }
     }
-    GETTEXTLENGTHEX length{GTL_NUMCHARS | GTL_PRECISE, 1200};
-    auto count = (size_t)SendMessageW(input, EM_GETTEXTLENGTHEX, (WPARAM)&length, 0);
-    std::wstring text(count + 2, L'\0');
+    const auto count = sourceLength(input);
+    if (count < 0 || count > 500000000)
+        throw std::runtime_error("Windows could not measure the document. Please try again.");
+    std::wstring text((size_t)count + 2, L'\0');
     GETTEXTEX get{(DWORD)(text.size() * sizeof(wchar_t)), GT_DEFAULT, 1200, nullptr, nullptr};
-    auto n = (size_t)SendMessageW(input, EM_GETTEXTEX, (WPARAM)&get, (LPARAM)text.data());
-    text.resize(n);
-    cachedText = editText(text);
+    auto n = SendMessageW(input, EM_GETTEXTEX, (WPARAM)&get, (LPARAM)text.data());
+    if (n != count)
+        throw std::runtime_error("Windows returned incomplete editor text. Please retry before saving.");
+    text.resize((size_t)n);
+    std::replace(text.begin(), text.end(), L'\r', L'\n');
+    cachedText = std::move(text);
     textCurrent = true;
     resetCapture();
     title();
@@ -806,11 +915,12 @@ void Editor::check(bool forPreview) {
     checkDue = true;
     previewPending = previewPending || forPreview;
     if (checkedRevision == revision && rendered) {
+        checkDue = false;
         if (previewPending) {
             previewPending = false;
             SendMessageW(input, EM_GETSCROLLPOS, 0, (LPARAM)&sourceScroll);
             preview = true;
-            SetWindowTextW(buttons[1], L"Source");
+            refreshModes();
             PostMessageW(owner, EditorPreview, 0, 0);
         } else if (live)
             PostMessageW(owner, EditorPreview, 0, 0);
@@ -826,23 +936,16 @@ void Editor::check(bool forPreview) {
     job = result;
     auto source = cachedText;
     auto path = linkBase();
-    std::thread([result, source = std::move(source), path]() mutable {
-        try {
-            result->document =
-                std::make_shared<Document>(parse(std::move(source), &result->cancel, 0xffffffff, true));
-            result->document->path = path;
-            result->headings = sourceOutline(result->document->source);
-            result->fences = sourceFences(result->document->source);
-            result->fenceSource = result->document->source;
-            if (!result->cancel.load())
-                result->diagnostics = validateDraft(*result->document, result->cancel);
-        } catch (const std::exception &e) {
-            result->error = fromUtf8(e.what());
-        }
-        result->done.store(true, std::memory_order_release);
-    }).detach();
+    startJob(result, [result, source = std::move(source), path]() mutable {
+        static_cast<DraftModel &>(*result) = analyzeDraft(std::move(source), path, result->cancel);
+    });
 }
 void Editor::updateWarnings() {
+    // Keep the last size while validation is pending, then reserve only the
+    // lines in use. A single warning should not displace five lines of prose.
+    auto rows = (int)std::clamp<size_t>(diagnostics.size(), 1, 5);
+    if (std::exchange(warningRows, rows) != rows && expanded)
+        PostMessageW(owner, EditorLayout, 0, 0);
     auto label = std::to_wstring(diagnostics.size()) + (diagnostics.size() == 1 ? L" warning" : L" warnings");
     SetWindowTextW(buttons[8], label.c_str());
     SendMessageW(warningList, LB_RESETCONTENT, 0, 0);
@@ -853,7 +956,42 @@ void Editor::updateWarnings() {
     if (diagnostics.empty())
         SendMessageW(warningList, LB_ADDSTRING, 0, (LPARAM)L"No Markdown warnings.");
 }
+void Editor::acceptAnalysis(DraftModel &model) {
+    rendered = model.document;
+    checkedRevision = outlineRevision = revision;
+    headings = std::move(model.headings);
+    fences = std::move(model.fences);
+    dirtyFrom = SIZE_MAX;
+    diagnostics.clear();
+    if (validationJob) {
+        validationJob->cancel = true;
+        validationJob.reset();
+    }
+    if (!model.validate) {
+        updateWarnings();
+        return;
+    }
+    // Link and filesystem checks are advisory. A slow folder must never hold
+    // up the formatted preview or delay durable completion of a save.
+    auto result = std::make_shared<Job>();
+    result->revision = revision;
+    validationJob = result;
+    SetWindowTextW(buttons[8], L"Checking…");
+    SendMessageW(warningList, LB_RESETCONTENT, 0, 0);
+    startJob(result, [result, verify = std::move(model.validate), document = rendered] {
+        result->diagnostics = verify(*document, result->cancel);
+    });
+}
 void Editor::poll() {
+    if (validationJob && validationJob->done.load(std::memory_order_acquire)) {
+        auto validation = std::move(validationJob);
+        if (!validation->cancel && validation->revision == revision) {
+            diagnostics = std::move(validation->diagnostics);
+            updateWarnings();
+            if (!validation->error.empty())
+                SetWindowTextW(buttons[8], L"Check failed");
+        }
+    }
     if (!job || !job->done.load(std::memory_order_acquire))
         return;
     auto result = std::move(job);
@@ -863,7 +1001,7 @@ void Editor::poll() {
             PostMessageW(owner, EditorFinish, 0, 0);
             return;
         }
-        baseline = std::move(result->baseline);
+        baseline = std::make_shared<FileBaseline>(std::move(result->baseline));
         ready = true;
         SendMessageW(input, EM_SETREADONLY, FALSE, 0);
         check();
@@ -872,17 +1010,10 @@ void Editor::poll() {
     }
     if (result->kind == Job::Validate) {
         if (result->revision == revision && !result->cancel.load()) {
-            checkedRevision = revision;
-            rendered = std::move(result->document);
-            headings = std::move(result->headings);
-            outlineRevision = revision;
-            fences = std::move(result->fences);
-            fenceSource = std::move(result->fenceSource);
-            dirtyFrom = SIZE_MAX;
-            diagnostics = std::move(result->diagnostics);
-            updateWarnings();
-            if (live && rendered)
-                PostMessageW(owner, EditorPreview, 0, 0);
+            if (result->document)
+                acceptAnalysis(*result);
+            if (result->document && (live || preview))
+                PostMessageW(owner, EditorPreview, preview ? 1 : 0, 0);
             if (!result->error.empty()) {
                 SetWindowTextW(buttons[8], L"Check failed");
                 previewPending = false;
@@ -895,62 +1026,47 @@ void Editor::poll() {
     saving = false;
     EnableWindow(panel, TRUE);
     SendMessageW(input, EM_SETREADONLY, FALSE, 0);
-    if (result->document && result->saved.status == SaveResult::Saved) {
-        rendered = result->document;
-        diagnostics = std::move(result->diagnostics);
-        checkedRevision = revision;
-        headings = std::move(result->headings);
-        fences = std::move(result->fences);
-        fenceSource = std::move(result->fenceSource);
-        outlineRevision = revision;
-        dirtyFrom = SIZE_MAX;
-        updateWarnings();
-    }
     if (!result->error.empty())
         result->saved.error = result->error;
     switch (result->saved.status) {
     case SaveResult::Saved: {
-        if (!recoveredSnapshot.empty()) {
-            std::error_code ignored;
-            std::filesystem::remove(recoveredSnapshot, ignored);
-            recoveredSnapshot.clear();
-        }
-        needsFirstSave = false;
-        baseline = std::move(result->saved.baseline);
-        auto savedText = editText(result->document->source);
-        if (savedText != cachedText) {
-            CHARRANGE selection;
-            SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&selection);
-            CHARRANGE all{0, -1};
-            updating = true;
-            SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&all);
-            SendMessageW(input, EM_STOPGROUPTYPING, 0, 0);
-            SendMessageW(input, EM_REPLACESEL, TRUE, (LPARAM)savedText.c_str());
-            SendMessageW(input, EM_STOPGROUPTYPING, 0, 0);
-            selection.cpMin = std::min<LONG>(selection.cpMin, (LONG)savedText.size());
-            selection.cpMax = std::min<LONG>(selection.cpMax, (LONG)savedText.size());
-            SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&selection);
-            updating = false;
-            cachedText = std::move(savedText);
+        const auto &savedText = result->document->sourceBuffer;
+        if (!result->reusePreview && *savedText != cachedText) {
+            if (!applySavedSource(*savedText)) {
+                needsFirstSave = true;
+                title();
+                PostMessageW(owner, EditorSaved, 1, 0);
+                themedMessageBox(owner,
+                                 L"The new file was saved, but Windows could not display all the rewritten "
+                                 L"links. Your original draft is still open. Reopen the saved file to "
+                                 L"continue working in the new location.",
+                                 L"Save As", MB_OK | MB_ICONWARNING);
+                break;
+            }
+            cachedText = *savedText;
             resetCapture();
             textCurrent = true;
             ++revision;
             checkedRevision = outlineRevision = revision;
         }
+        if (!recoveredSnapshot.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(recoveredSnapshot, ignored);
+            recoveredSnapshot.clear();
+            discoverDrafts();
+        }
+        needsFirstSave = false;
+        baseline = std::make_shared<FileBaseline>(std::move(result->saved.baseline));
         baselineText = cachedText;
         filePath = savePath;
         recoveredBase.clear();
         externalChanged = false;
         diskStamp = result->saved.stamp;
-        if (recovery) {
-            auto old = recovery;
-            retiredRecovery.push_back(old);
-            recovery = std::make_shared<DraftRecovery>();
-            std::thread([old] { old->clear(true); }).detach();
-        }
-        rendered = std::move(result->document);
-        if (rendered)
-            rendered->path = filePath;
+        retireRecovery();
+        result->document->sourceBuffer = std::move(result->saved.sourceBuffer);
+        result->document->encoding = std::move(result->saved.encoding);
+        if (!result->reusePreview)
+            acceptAnalysis(*result);
         title();
         PostMessageW(owner, EditorSaved, 0, 0);
         break;
@@ -962,7 +1078,7 @@ void Editor::poll() {
                              L"current file\nNo: Save As another file\nCancel: keep editing",
                              L"File changed", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3);
         if (choice == IDYES)
-            startSave(true);
+            startSave(std::move(result->saved.baseline));
         else if (choice == IDNO) {
             if (!save(true))
                 PostMessageW(owner, EditorSaved, 1, 0);
@@ -974,7 +1090,7 @@ void Editor::poll() {
         if (themedMessageBox(owner, L"This encoding cannot represent your changes. Save as UTF-8 instead?",
                              L"Save Markdown", MB_YESNO | MB_ICONQUESTION) == IDYES) {
             convertUtf8 = true;
-            startSave(overwrite);
+            startSave(std::move(result->approved));
         } else
             PostMessageW(owner, EditorSaved, 1, 0);
         break;
@@ -988,7 +1104,7 @@ void Editor::poll() {
         break;
     }
 }
-void Editor::startSave(bool readExpected) {
+void Editor::startSave(std::optional<FileBaseline> approved, std::optional<SaveTarget> target) {
     if (auxiliary && auxiliary->kind == Auxiliary::Reload) {
         auxiliary->cancel = true;
         auxiliary.reset();
@@ -997,36 +1113,51 @@ void Editor::startSave(bool readExpected) {
         job->cancel.store(true);
     auto result = std::make_shared<Job>();
     result->kind = Job::Write;
-    job = result;
-    saving = true;
-    overwrite = readExpected;
-    EnableWindow(panel, FALSE);
-    SendMessageW(input, EM_SETREADONLY, TRUE, 0);
-    auto text = cachedText;
+    result->reusePreview =
+        checkedRevision == revision && rendered && rendered->path == savePath && savePath == linkBase();
+    if (result->reusePreview)
+        result->document = rendered;
+    result->approved = std::move(approved);
+    auto snapshot = result->reusePreview ? findTextSnapshot() : nullptr;
+    auto text = snapshot ? std::wstring() : cachedText;
     auto path = savePath;
     auto original = baseline;
     auto originalPath = linkBase();
     bool utf8 = convertUtf8;
-    std::thread([result, text = std::move(text), path, originalPath, original = std::move(original),
-                 readExpected, utf8]() mutable {
+    auto limit = (size_t)SendMessageW(input, EM_GETLIMITTEXT, 0, 0);
+    job = result;
+    saving = true;
+    EnableWindow(panel, FALSE);
+    SendMessageW(input, EM_SETREADONLY, TRUE, 0);
+    startJob(result, [result, text = std::move(text), snapshot, path = std::move(path),
+                      originalPath = std::move(originalPath), original = std::move(original),
+                      target = std::move(target), utf8, limit]() mutable {
         try {
-            if (path != originalPath)
-                text = rebaseLocalLinks(text, originalPath, path);
-            result->document = std::make_shared<Document>(parse(text, &result->cancel, 0xffffffff, true));
-            result->document->path = path;
-            result->headings = sourceOutline(text);
-            result->fences = sourceFences(text);
-            result->fenceSource = text;
-            result->diagnostics = validateDraft(*result->document, result->cancel);
-            auto expected = readExpected ? readBaseline(path) : original;
-            result->saved = saveDraft(path, text, expected, original, utf8);
-            if (result->saved.status == SaveResult::Saved)
-                result->document->source = decode(result->saved.baseline.bytes, &result->document->encoding);
+            if (target) {
+                auto selected = readBaseline(path);
+                if (!target->matches(selected.stamp)) {
+                    result->saved.status = SaveResult::Conflict;
+                    result->saved.baseline = std::move(selected);
+                    return;
+                }
+                result->approved = std::move(selected);
+            }
+            if (!snapshot) {
+                if (path != originalPath) {
+                    text = rebaseLocalLinks(text, originalPath, path);
+                    if (text.size() > limit)
+                        throw std::runtime_error("Rewriting links would exceed the editor's size limit. "
+                                                 "Choose a location closer to the original file.");
+                }
+                static_cast<DraftModel &>(*result) = analyzeDraft(std::move(text), path, result->cancel);
+            }
+            const auto &expected = result->approved ? *result->approved : *original;
+            result->saved =
+                saveDraft(path, snapshot ? *snapshot : result->document->source(), expected, *original, utf8);
         } catch (const std::exception &e) {
             result->saved.error = fromUtf8(e.what());
         }
-        result->done.store(true, std::memory_order_release);
-    }).detach();
+    });
 }
 bool Editor::save(bool saveAs) {
     if (auxiliary && (auxiliary->kind == Auxiliary::Image || auxiliary->kind == Auxiliary::ReplaceAll ||
@@ -1041,25 +1172,17 @@ bool Editor::save(bool saveAs) {
     captureText();
     savePath = filePath;
     convertUtf8 = false;
-    overwrite = false;
+    std::optional<SaveTarget> target;
     if (saveAs || filePath.empty()) {
-        std::array<wchar_t, 32768> path{};
-        auto name = filePath.empty() ? L"Untitled.md" : filePath.wstring();
-        wcsncpy_s(path.data(), path.size(), name.c_str(), _TRUNCATE);
-        OPENFILENAMEW dialog{sizeof(dialog)};
-        dialog.hwndOwner = owner;
-        dialog.lpstrFile = path.data();
-        dialog.nMaxFile = (DWORD)path.size();
-        dialog.lpstrFilter = L"Markdown files\0*.md\0All files\0*.*\0";
-        dialog.lpstrDefExt = L"md";
-        dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if (!GetSaveFileNameW(&dialog))
+        target = chooseSaveTarget(owner, filePath.empty() ? L"Untitled.md" : filePath, false);
+        if (!target)
             return false;
-        savePath = path.data();
-        overwrite = savePath != filePath;
+        savePath = target->path;
+        if (savePath == filePath)
+            target.reset();
     }
     KillTimer(panel, 2);
-    startSave(overwrite);
+    startSave({}, std::move(target));
     return true;
 }
 Editor::Leave Editor::leave() {
@@ -1098,6 +1221,12 @@ void Editor::replace(const TextEdit &edit) {
         focus();
         return;
     }
+    if (edit.replacement.size() > edit.length) {
+        auto length = fullCapture ? (size_t)sourceLength(input) : liveLength;
+        auto limit = (size_t)SendMessageW(input, EM_GETLIMITTEXT, 0, 0);
+        if (length > limit || edit.replacement.size() - edit.length > limit - length)
+            throw std::runtime_error("This edit would exceed the document size limit.");
+    }
     CHARRANGE range{(LONG)edit.start, (LONG)(edit.start + edit.length)};
     SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&range);
     SendMessageW(input, EM_STOPGROUPTYPING, 0, 0);
@@ -1114,7 +1243,7 @@ void Editor::replace(const TextEdit &edit) {
 void Editor::insert(Insert kind, unsigned level) {
     if (preview) {
         preview = false;
-        SetWindowTextW(buttons[1], L"Preview");
+        refreshModes();
         PostMessageW(owner, EditorLayout, 0, 0);
     }
     if (!ready || saving)
@@ -1172,7 +1301,7 @@ unsigned Editor::trackMenu(HMENU menu, UINT flags, int x, int y) {
         item.dwItemData = (ULONG_PTR)&rows[i];
         SetMenuItemInfoW(menu, i, TRUE, &item);
     }
-    auto brush = CreateSolidBrush(dark ? RGB(28, 34, 45) : RGB(255, 255, 255));
+    auto brush = CreateSolidBrush(nativeColors(dark).panel);
     MENUINFO info{sizeof(info)};
     info.fMask = MIM_BACKGROUND | MIM_STYLE;
     info.hbrBack = brush;
@@ -1214,26 +1343,25 @@ void Editor::drawMenu(const DRAWITEMSTRUCT &item) const {
     auto dc = item.hDC;
     auto saved = SaveDC(dc);
     auto r = item.rcItem;
-    SetDCBrushColor(dc, dark ? RGB(28, 34, 45) : RGB(255, 255, 255));
+    SetDCBrushColor(dc, nativeColors(dark).panel);
     FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
     SelectObject(dc, GetStockObject(DC_BRUSH));
     SelectObject(dc, GetStockObject(DC_PEN));
     bool disabled = (item.itemState & (ODS_DISABLED | ODS_GRAYED)) != 0;
     if (text.empty()) {
-        SetDCPenColor(dc, dark ? RGB(48, 58, 73) : RGB(220, 226, 235));
+        SetDCPenColor(dc, nativeColors(dark).border);
         MoveToEx(dc, r.left + px(12), (r.top + r.bottom) / 2, nullptr);
         LineTo(dc, r.right - px(12), (r.top + r.bottom) / 2);
     } else {
         if ((item.itemState & ODS_SELECTED) && !disabled) {
             SelectObject(dc, GetStockObject(NULL_PEN));
-            SetDCBrushColor(dc, dark ? RGB(46, 59, 78) : RGB(230, 237, 250));
+            SetDCBrushColor(dc, nativeColors(dark).hover);
             RoundRect(dc, r.left + px(4), r.top + px(2), r.right - px(4), r.bottom - px(2), px(8), px(8));
             SelectObject(dc, GetStockObject(DC_PEN));
         }
         SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, disabled ? (dark ? RGB(108, 119, 136) : RGB(148, 157, 170))
-                                  : (dark ? RGB(229, 233, 240) : RGB(32, 41, 56)));
+        SetTextColor(dc, disabled ? (nativeColors(dark).disabled) : (nativeColors(dark).text));
         auto label = r;
         label.left += px(34);
         label.right -= px(16);
@@ -1245,8 +1373,8 @@ void Editor::drawMenu(const DRAWITEMSTRUCT &item) const {
             GetTextExtentPoint32W(dc, shortcut, length, &size);
             RECT cap{label.right - size.cx - px(16), (r.top + r.bottom - size.cy) / 2 - px(2), label.right,
                      (r.top + r.bottom + size.cy) / 2 + px(2)};
-            SetDCBrushColor(dc, dark ? RGB(36, 44, 57) : RGB(245, 247, 250));
-            SetDCPenColor(dc, dark ? RGB(71, 83, 101) : RGB(190, 199, 212));
+            SetDCBrushColor(dc, nativeColors(dark).keycap);
+            SetDCPenColor(dc, nativeColors(dark).keyBorder);
             RoundRect(dc, cap.left, cap.top, cap.right, cap.bottom, px(6), px(6));
             DrawTextW(dc, shortcut, length, &cap, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
             label.right = cap.left - px(24);
@@ -1254,7 +1382,7 @@ void Editor::drawMenu(const DRAWITEMSTRUCT &item) const {
         DrawTextW(dc, text.c_str(), (int)(tab == text.npos ? text.size() : tab), &label,
                   DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         if (item.itemState & ODS_CHECKED) {
-            auto pen = CreatePen(PS_SOLID, std::max(1, px(2)), dark ? RGB(144, 185, 255) : RGB(39, 95, 199));
+            auto pen = CreatePen(PS_SOLID, std::max(1, px(2)), nativeColors(dark).accent);
             auto previous = SelectObject(dc, pen);
             LONG x = r.left + px(14), y = (r.top + r.bottom) / 2;
             POINT points[] = {{x, y}, {x + px(3), y + px(3)}, {x + px(9), y - px(4)}};
@@ -1270,47 +1398,55 @@ void Editor::popup(bool overflow) {
     if (overflow) {
         for (size_t order = hiddenFrom; order < std::size(toolbarOrder); ++order) {
             auto i = toolbarOrder[order];
-            // The three direct list actions below replace the toolbar's chooser.
-            if (i + 1 == List)
+            if (i + 1 == Recover)
                 continue;
-            AppendMenuW(menu, MF_STRING, i + 1, labels[i]);
+            bool checked = (i + 1 == Live && live) || (i + 1 == Preview && preview) ||
+                           (i + 1 == Source && !preview && !live);
+            AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : 0), i + 1, labels[i]);
         }
+        if (hiddenFrom < std::size(toolbarOrder))
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 20, L"Save As…\tCtrl+Shift+S");
+        AppendMenuW(menu, MF_STRING, 59, L"Export HTML…");
+        AppendMenuW(menu, MF_STRING, 60, L"Print / PDF…");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 50, L"Find…\tCtrl+F");
+        AppendMenuW(menu, MF_STRING, 51, L"Find and replace…\tCtrl+H");
+        AppendMenuW(menu, MF_STRING, 52, L"Document outline…\tCtrl+Shift+O");
+        AppendMenuW(menu, MF_STRING | (auxiliary ? MF_GRAYED : 0), 64, L"Document statistics…\tCtrl+Shift+D");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (SendMessageW(input, EM_CANUNDO, 0, 0) ? 0 : MF_GRAYED), 24,
+                    L"Undo\tCtrl+Z");
+        AppendMenuW(menu, MF_STRING | (SendMessageW(input, EM_CANREDO, 0, 0) ? 0 : MF_GRAYED), 25,
+                    L"Redo\tCtrl+Y");
+        AppendMenuW(menu, MF_STRING | (highlighting ? MF_CHECKED : 0), 57, L"Source and code highlighting");
+        AppendMenuW(menu, MF_STRING | (synchronized ? MF_CHECKED : 0), 58, L"Synchronize split scrolling");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (canReload() ? 0 : MF_GRAYED), 61,
+                    externalChanged ? L"File changed — reload from disk…" : L"Reload from disk…");
+        AppendMenuW(menu, MF_STRING, 53, L"Recover draft…\tCtrl+Shift+R");
+        if (auxiliary)
+            AppendMenuW(menu, MF_STRING, 63, L"Cancel pending action");
+    } else {
+        const wchar_t *items[] = {L"Table…",
+                                  L"Image…",
+                                  L"Bulleted list\tCtrl+Shift+8",
+                                  L"Numbered list\tCtrl+Shift+7",
+                                  L"Task list\tCtrl+Shift+9",
+                                  L"Quote\tCtrl+Shift+Q",
+                                  L"Code block\tCtrl+Shift+C",
+                                  L"Horizontal rule",
+                                  L"Strikethrough\tCtrl+Shift+X",
+                                  L"Inline code\tCtrl+Shift+K"};
+        for (unsigned i = 0; i < std::size(items); ++i)
+            AppendMenuW(menu, MF_STRING, 30 + i, items[i]);
+        AppendMenuW(menu, MF_STRING, 62, L"Link to heading…");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 56, L"Edit table at caret…");
+        AppendMenuW(menu, MF_STRING, 54, L"Copy image into assets folder…");
+        AppendMenuW(menu, MF_STRING, 55, L"Paste image from clipboard");
     }
-    AppendMenuW(menu, MF_STRING, 20, L"Save As…\tCtrl+Shift+S");
-    AppendMenuW(menu, MF_STRING, 50, L"Find…\tCtrl+F");
-    AppendMenuW(menu, MF_STRING, 51, L"Find and replace…\tCtrl+H");
-    AppendMenuW(menu, MF_STRING, 52, L"Document outline…\tCtrl+Shift+O");
-    AppendMenuW(menu, MF_STRING, 53, L"Recover draft…");
-    AppendMenuW(menu, MF_STRING, 54, L"Copy image into assets folder…");
-    AppendMenuW(menu, MF_STRING, 55, L"Paste image from clipboard");
-    AppendMenuW(menu, MF_STRING, 56, L"Edit table at caret…");
-    AppendMenuW(menu, MF_STRING | (highlighting ? MF_CHECKED : 0), 57, L"Source and code highlighting");
-    AppendMenuW(menu, MF_STRING | (synchronized ? MF_CHECKED : 0), 58, L"Synchronize live preview scrolling");
-    AppendMenuW(menu, MF_STRING, 59, L"Export HTML…");
-    AppendMenuW(menu, MF_STRING, 60, L"Print / PDF…");
-    AppendMenuW(menu, MF_STRING, 61,
-                externalChanged ? L"File changed — reload from disk…" : L"Reload from disk…");
-    AppendMenuW(menu, MF_STRING, 62, L"Link to heading…");
-    AppendMenuW(menu, MF_STRING | (auxiliary ? 0 : MF_GRAYED), 63, L"Cancel pending action");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (SendMessageW(input, EM_CANUNDO, 0, 0) ? 0 : MF_GRAYED), 24,
-                L"Undo\tCtrl+Z");
-    AppendMenuW(menu, MF_STRING | (SendMessageW(input, EM_CANREDO, 0, 0) ? 0 : MF_GRAYED), 25,
-                L"Redo\tCtrl+Y");
-    const wchar_t *items[] = {L"Table…",
-                              L"Image…",
-                              L"Bulleted list\tCtrl+Shift+8",
-                              L"Numbered list\tCtrl+Shift+7",
-                              L"Task list\tCtrl+Shift+9",
-                              L"Quote",
-                              L"Code block",
-                              L"Horizontal rule",
-                              L"Strikethrough",
-                              L"Inline code"};
-    for (unsigned i = 0; i < std::size(items); ++i)
-        AppendMenuW(menu, MF_STRING, 30 + i, items[i]);
-    auto button = buttons[overflow ? 9 : 7];
+    auto button = buttons[overflow || !IsWindowVisible(buttons[7]) ? 9 : 7];
     RECT r;
     GetWindowRect(button, &r);
     unsigned action = trackMenu(menu, TPM_LEFTALIGN, r.left, r.bottom);
@@ -1321,7 +1457,7 @@ void Editor::popup(bool overflow) {
 void Editor::command(unsigned id) {
     if (saving)
         return;
-    if (id >= 50 && id <= 63) {
+    if (id >= 50 && id <= 64) {
         switch (id) {
         case 50:
             findReplace(false);
@@ -1329,6 +1465,21 @@ void Editor::command(unsigned id) {
         case 51:
             findReplace(true);
             break;
+        case 64: {
+            if (auxiliary || !ready)
+                break;
+            auto source = findTextSnapshot();
+            CHARRANGE range{};
+            SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&range);
+            auto result = std::make_shared<Auxiliary>();
+            result->kind = Auxiliary::Statistics;
+            result->revision = revision;
+            auxiliary = result;
+            startJob(result, [result, source, range, original = baseline] {
+                result->text = writingSummary(*source, range.cpMin, range.cpMax, *original, result->cancel);
+            });
+            break;
+        }
         case 52:
             outline();
             break;
@@ -1392,23 +1543,22 @@ void Editor::command(unsigned id) {
             result->path = filePath;
             result->revision = revision;
             auxiliary = result;
-            std::thread([result] {
-                try {
-                    result->stamp = fileStamp(result->path);
-                    result->baseline = readBaseline(result->path);
-                    if (!result->baseline.exists)
-                        throw std::runtime_error("The file no longer exists.");
-                    auto source = decode(result->baseline.bytes);
-                    if (source.find(L'\0') != source.npos)
-                        throw std::runtime_error(
-                            "This file contains null characters and cannot be edited safely.");
-                    result->document = std::make_shared<Document>(parse(std::move(source)));
-                    result->document->path = result->path;
-                } catch (const std::exception &e) {
-                    result->error = fromUtf8(e.what());
-                }
-                result->done.store(true, std::memory_order_release);
-            }).detach();
+            startJob(result, [result] {
+                result->baseline = readBaseline(result->path);
+                result->stamp = result->baseline.stamp;
+                if (!result->baseline.exists)
+                    throw std::runtime_error("The file no longer exists.");
+                std::wstring encoding;
+                auto source = decode(result->baseline.bytes, &encoding);
+                if (source.find(L'\0') != source.npos)
+                    throw std::runtime_error(
+                        "This file contains null characters and cannot be edited safely.");
+                static_cast<DraftModel &>(*result) =
+                    analyzeDraft(editText(source), result->path, result->cancel);
+                result->text = result->document->source();
+                result->document->encoding = std::move(encoding);
+                result->document->sourceBuffer = std::make_shared<const std::wstring>(std::move(source));
+            });
             break;
         }
         case 62: {
@@ -1418,25 +1568,30 @@ void Editor::command(unsigned id) {
                                  L"Link to heading", MB_OK);
                 break;
             }
-            HMENU menu = CreatePopupMenu();
-            std::vector<std::pair<std::wstring, std::wstring>> choices;
-            visitBlocks(rendered->blocks, [&](const Block &b) {
-                if (b.kind == Kind::Heading && b.anchor && choices.size() < 500) {
-                    choices.emplace_back(rendered->text.substr(b.start, b.length), *b.anchor);
-                    AppendMenuW(menu, MF_STRING, choices.size(), choices.back().first.c_str());
-                }
-                return choices.size() < 500;
+            auto document = rendered;
+            std::vector<const Block *> choices;
+            visitBlocks(document->blocks, [&](const Block &b) {
+                if (b.kind == Kind::Heading && b.anchor)
+                    choices.push_back(&b);
+                return true;
             });
-            POINT point;
-            GetCursorPos(&point);
-            auto selected = trackMenu(menu, 0, point.x, point.y);
-            DestroyMenu(menu);
+            if (choices.empty()) {
+                themedMessageBox(owner, L"This document has no headings.", L"Link to heading", MB_OK);
+                break;
+            }
+            auto selected = chooseItem(owner, L"Link to heading", L"Insert", choices.size(), [&](size_t i) {
+                const auto &b = *choices[i];
+                return PickerItem{std::wstring_view(document->text).substr(b.start, b.length), *b.anchor,
+                                  b.level};
+            });
             if (selected) {
+                const auto &b = *choices[*selected];
                 captureText();
                 CHARRANGE r;
                 SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&r);
                 replace(insertMarkdown(cachedText, r.cpMin, r.cpMax, Insert::Link, 0, 0,
-                                       choices[selected - 1].first, L"#" + choices[selected - 1].second));
+                                       std::wstring_view(document->text).substr(b.start, b.length),
+                                       L"#" + *b.anchor));
             }
             break;
         }
@@ -1453,7 +1608,17 @@ void Editor::command(unsigned id) {
     }
     if (id == Save)
         save();
-    else if (id == Preview)
+    else if (id == Recover)
+        recover();
+    else if (id == Source) {
+        previewPending = false;
+        if (preview)
+            togglePreview();
+        else if (live)
+            command(Live);
+        else
+            focus();
+    } else if (id == Preview)
         togglePreview();
     else if (id == Finish)
         PostMessageW(owner, EditorFinish, 0, 0);
@@ -1473,7 +1638,7 @@ void Editor::command(unsigned id) {
         AppendMenuW(menu, MF_STRING, 22, L"Numbered list\tCtrl+Shift+7");
         AppendMenuW(menu, MF_STRING, 23, L"Task list\tCtrl+Shift+9");
         RECT r;
-        GetWindowRect(buttons[13], &r);
+        GetWindowRect(IsWindowVisible(buttons[13]) ? buttons[13] : buttons[9], &r);
         auto action = trackMenu(menu, 0, r.left, r.bottom);
         DestroyMenu(menu);
         if (action)
@@ -1484,9 +1649,9 @@ void Editor::command(unsigned id) {
         if (preview) {
             preview = false;
             restoreScroll = true;
-            SetWindowTextW(buttons[1], L"Preview");
+            refreshModes();
         }
-        SetWindowTextW(buttons[11], live ? L"Live: on" : L"Live");
+        refreshModes();
         PostMessageW(owner, EditorLayout, 0, 0);
         if (live)
             check();
@@ -1499,7 +1664,7 @@ void Editor::command(unsigned id) {
         for (unsigned i = 1; i <= 6; ++i)
             AppendMenuW(menu, MF_STRING, 40 + i, (L"Heading " + std::to_wstring(i)).c_str());
         RECT r;
-        GetWindowRect(buttons[3], &r);
+        GetWindowRect(IsWindowVisible(buttons[3]) ? buttons[3] : buttons[9], &r);
         auto action = trackMenu(menu, 0, r.left, r.bottom);
         DestroyMenu(menu);
         if (action)
@@ -1508,6 +1673,7 @@ void Editor::command(unsigned id) {
         popup(id == Overflow);
     else if (id == Warnings) {
         expanded = !expanded;
+        InvalidateRect(buttons[8], nullptr, FALSE);
         PostMessageW(owner, EditorLayout, 0, 0);
     } else if (id == 20)
         save(true);
@@ -1525,16 +1691,27 @@ void Editor::command(unsigned id) {
         insert(kinds[id - 30]);
     }
 }
+void Editor::refreshModes() {
+    for (auto id : {Source, Live, Preview}) {
+        auto button = buttons[id - 1];
+        bool active = id == Source ? !preview && !live : id == Live ? live : preview;
+        auto name = std::wstring(labels[id - 1]) + (active ? L" (active)" : L"");
+        if (windowText(button) != name) {
+            SetWindowTextW(button, name.c_str());
+            InvalidateRect(button, nullptr, FALSE);
+        }
+    }
+}
 void Editor::togglePreview() {
     if (live) {
         live = false;
-        SetWindowTextW(buttons[11], L"Live");
+        refreshModes();
         PostMessageW(owner, EditorLayout, 0, 0);
     }
     if (preview) {
         preview = false;
         restoreScroll = true;
-        SetWindowTextW(buttons[1], L"Preview");
+        refreshModes();
         PostMessageW(owner, EditorLayout, 0, 0);
         focus();
     } else
@@ -1547,7 +1724,7 @@ void Editor::focus() {
 void Editor::setVisible(bool visible) {
     ShowWindow(panel, visible ? SW_SHOWNA : SW_HIDE);
     if (visible)
-        title();
+        title(true);
 }
 bool Editor::canReload() const {
     return ready && !saving && !auxiliary && !filePath.empty() && !needsFirstSave;
@@ -1592,16 +1769,21 @@ void Editor::find() {
     SendMessageW(owner, EditorFind, 0, 0);
 }
 void Editor::prepareFind() {
-    if (preview) togglePreview();
-    if (findDialog) DestroyWindow(findDialog);
+    if (preview)
+        togglePreview();
+    if (findDialog)
+        DestroyWindow(findDialog);
 }
 std::shared_ptr<const std::wstring> Editor::findTextSnapshot() {
     captureText();
+    if (checkedRevision == revision && rendered && rendered->source() == cachedText)
+        return rendered->sourceBuffer;
     return std::make_shared<const std::wstring>(cachedText);
 }
 void Editor::setReplaceFind(const std::wstring &query, SearchOptions options) {
     wcsncpy_s(findBuffer.data(), findBuffer.size(), query.c_str(), _TRUNCATE);
-    replaceFindFlags = FR_DOWN | (options.matchCase ? FR_MATCHCASE : 0) | (options.wholeWord ? FR_WHOLEWORD : 0);
+    replaceFindFlags =
+        FR_DOWN | (options.matchCase ? FR_MATCHCASE : 0) | (options.wholeWord ? FR_WHOLEWORD : 0);
 }
 void Editor::setFindResults(std::shared_ptr<const MatchIndex> results, uint32_t active) {
     clearFindHighlights();
@@ -1615,7 +1797,8 @@ void Editor::revealFind(uint32_t start, uint32_t length) {
     CHARRANGE selected{(LONG)start, (LONG)(start + length)};
     SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&selected);
     SendMessageW(input, EM_SCROLLCARET, 0, 0);
-    if (live && synchronized) PostMessageW(owner, EditorScroll, 0, 0);
+    if (live && synchronized)
+        PostMessageW(owner, EditorScroll, 0, 0);
 }
 void Editor::presentFind() {
     paintFindHighlights();
@@ -1623,7 +1806,8 @@ void Editor::presentFind() {
 }
 // Temporary TOM background effects do not enter the document's undo stream.
 static void temporaryFindBackground(ITextDocument *tom, LONG start, LONG end, LONG color) {
-    if (end <= start) return;
+    if (end <= start)
+        return;
     Microsoft::WRL::ComPtr<ITextRange> range;
     Microsoft::WRL::ComPtr<ITextFont> font;
     if (SUCCEEDED(tom->Range(start, end, &range)) && SUCCEEDED(range->GetFont(&font))) {
@@ -1633,15 +1817,17 @@ static void temporaryFindBackground(ITextDocument *tom, LONG start, LONG end, LO
     }
 }
 void Editor::clearFindHighlights() {
-    if (searchFormatTo <= searchFormatFrom) return;
+    if (searchFormatTo <= searchFormatFrom)
+        return;
     Microsoft::WRL::ComPtr<IRichEditOle> ole;
     SendMessageW(input, EM_GETOLEINTERFACE, 0, (LPARAM)ole.GetAddressOf());
     Microsoft::WRL::ComPtr<ITextDocument> tom;
     if (ole && SUCCEEDED(ole.As(&tom))) {
-        bool old = updating; updating = true;
+        bool old = updating;
+        updating = true;
         auto modified = SendMessageW(input, EM_GETMODIFY, 0, 0);
         tom->Undo(tomSuspend, nullptr);
-        temporaryFindBackground(tom.Get(), searchFormatFrom, searchFormatTo, dark ? RGB(16, 19, 25) : RGB(250, 251, 253));
+        temporaryFindBackground(tom.Get(), searchFormatFrom, searchFormatTo, nativeColors(dark).background);
         tom->Undo(tomResume, nullptr);
         SendMessageW(input, EM_SETMODIFY, modified, 0);
         updating = old;
@@ -1651,12 +1837,14 @@ void Editor::clearFindHighlights() {
 void Editor::projectFindMarkers() {
     searchMarkerRows.clear();
     searchActiveRow = -1;
-    if (!searchResults) return;
+    if (!searchResults)
+        return;
     auto track = scrollTrack(input, SB_VERT);
     int extent = std::max(1L, track.bottom - track.top - 1), previous = -1;
     for (auto line : searchResults->lines) {
         int y = (int)((uint64_t)line * extent / std::max(1u, searchResults->totalLines));
-        if (y != previous) searchMarkerRows.push_back(y);
+        if (y != previous)
+            searchMarkerRows.push_back(y);
         previous = y;
     }
     if (activeSearch != UINT32_MAX && !searchResults->lines.empty()) {
@@ -1665,37 +1853,37 @@ void Editor::projectFindMarkers() {
     }
 }
 void Editor::paintFindHighlights() {
-    if (paintingFind || !searchResults || preview || !ready) return;
+    if (paintingFind || !searchResults || preview || !ready)
+        return;
     paintingFind = true;
     clearFindHighlights();
     Microsoft::WRL::ComPtr<IRichEditOle> ole;
     SendMessageW(input, EM_GETOLEINTERFACE, 0, (LPARAM)ole.GetAddressOf());
     Microsoft::WRL::ComPtr<ITextDocument> tom;
     if (ole && SUCCEEDED(ole.As(&tom))) {
-        RECT rect; GetClientRect(input, &rect);
+        RECT rect;
+        GetClientRect(input, &rect);
         POINT a{0, 0}, b{rect.right, rect.bottom};
         auto from = (LONG)SendMessageW(input, EM_CHARFROMPOS, 0, (LPARAM)&a);
         auto to = (LONG)SendMessageW(input, EM_CHARFROMPOS, 0, (LPARAM)&b) + 1;
         // Keep the horizontal viewport's starting character: returning to the
         // line start would miss matches far to the right on very long lines.
         to = std::min(to + 1, from + 32768);
-        bool old = updating; updating = true;
+        bool old = updating;
+        updating = true;
         auto modified = SendMessageW(input, EM_GETMODIFY, 0, 0);
         tom->Undo(tomSuspend, nullptr);
-        auto &hits = searchResults->offsets;
         auto length = searchResults->length;
-        auto it = std::lower_bound(hits.begin(), hits.end(), from >= (LONG)length ? from - length + 1 : 0);
-        for (; it != hits.end() && *it < (uint32_t)std::max(0L, to); ++it) {
-            LONG end = (LONG)(*it + length);
-            temporaryFindBackground(tom.Get(), (LONG)*it, end,
-                                    dark ? RGB(89, 72, 30) : RGB(255, 233, 151));
-            searchFormatFrom = std::min(from, (LONG)*it);
-            searchFormatTo = std::max(searchFormatTo, end);
-        }
+        searchResults->visible(
+            (uint32_t)std::max(0L, from), (uint32_t)std::max(0L, to), [&](uint32_t begin, uint32_t end) {
+                temporaryFindBackground(tom.Get(), (LONG)begin, (LONG)end, nativeColors(dark).match);
+                searchFormatFrom = searchFormatTo ? std::min(searchFormatFrom, (LONG)begin) : (LONG)begin;
+                searchFormatTo = std::max(searchFormatTo, (LONG)end);
+            });
         if (activeSearch != UINT32_MAX && activeSearch < (uint32_t)std::max(0L, to) &&
             activeSearch + length > (uint32_t)std::max(0L, from))
             temporaryFindBackground(tom.Get(), (LONG)activeSearch, (LONG)(activeSearch + length),
-                                    dark ? RGB(140, 85, 24) : RGB(255, 182, 75));
+                                    nativeColors(dark).currentMatch);
         tom->Undo(tomResume, nullptr);
         SendMessageW(input, EM_SETMODIFY, modified, 0);
         updating = old;
@@ -1707,7 +1895,10 @@ bool Editor::dialogMessage(MSG &msg) {
     return findDialog && IsDialogMessageW(findDialog, &msg);
 }
 void Editor::findReplace(bool replacing) {
-    if (!replacing) { find(); return; }
+    if (!replacing) {
+        find();
+        return;
+    }
     SendMessageW(owner, EditorReplace, 0, 0);
     if (!ready || saving)
         return;
@@ -1744,16 +1935,11 @@ void Editor::findAction(DWORD flags) {
         auxiliary = result;
         auto source = cachedText;
         std::wstring query = findBuffer.data(), replacement = replaceBuffer.data();
-        std::thread([result, source = std::move(source), query = std::move(query),
-                     replacement = std::move(replacement), options] {
-            try {
-                result->text = replaceMatches(source, query, replacement, !!(options & FR_MATCHCASE),
-                                              !!(options & FR_WHOLEWORD), result->cancel);
-            } catch (const std::exception &e) {
-                result->error = fromUtf8(e.what());
-            }
-            result->done.store(true, std::memory_order_release);
-        }).detach();
+        startJob(result, [result, source = std::move(source), query = std::move(query),
+                          replacement = std::move(replacement), options] {
+            result->text = replaceMatches(source, query, replacement, !!(options & FR_MATCHCASE),
+                                          !!(options & FR_WHOLEWORD), result->cancel);
+        });
         return;
     }
     CHARRANGE selection;
@@ -1794,27 +1980,69 @@ void Editor::outline() {
         themedMessageBox(owner, L"This document has no headings.", L"Document outline", MB_OK);
         return;
     }
-    HMENU menu = CreatePopupMenu();
-    for (size_t i = 0; i < std::min<size_t>(headings.size(), 500); ++i) {
-        auto label = std::wstring((headings[i].level - 1) * 2, L' ') +
-                     (headings[i].title.empty() ? L"Untitled heading" : headings[i].title);
-        AppendMenuW(menu, MF_STRING, i + 1, label.c_str());
-    }
-    POINT point;
-    GetCursorPos(&point);
-    auto choice = trackMenu(menu, 0, point.x, point.y);
-    DestroyMenu(menu);
+    CHARRANGE caret{};
+    SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&caret);
+    auto next = std::upper_bound(headings.begin(), headings.end(), (size_t)std::max(0L, caret.cpMin),
+                                 [](size_t at, const HeadingEntry &entry) { return at < entry.offset; });
+    auto current = next == headings.begin() ? 0 : (size_t)(next - headings.begin() - 1);
+    auto choice = chooseItem(
+        owner, L"Document outline", L"Go to", headings.size(),
+        [&](size_t i) {
+            const auto &h = headings[i];
+            return PickerItem{h.title.empty() ? std::wstring_view(L"Untitled heading")
+                                              : std::wstring_view(h.title),
+                              {},
+                              h.level};
+        },
+        current);
     if (choice)
-        sourceAtHeading(choice - 1);
+        sourceAtHeading(*choice);
 }
 void Editor::sourceAtHeading(size_t index) {
     if (outlineRevision != revision || index >= headings.size())
         return;
-    if (preview)
+    sourceAt(headings[index].offset);
+}
+void Editor::sourceAt(size_t offset, size_t additionalLines) {
+    if (outlineRevision != revision || offset > cachedText.size() || saving)
+        return;
+    for (size_t i = 0; i < additionalLines; ++i) {
+        auto next = cachedText.find(L'\n', offset);
+        if (next == cachedText.npos)
+            break;
+        offset = next + 1;
+    }
+    if (preview) {
         togglePreview();
-    CHARRANGE range{(LONG)headings[index].offset, (LONG)headings[index].offset};
+        restoreScroll = false;
+        revealSource = true;
+    }
+    CHARRANGE range{(LONG)offset, (LONG)offset};
     SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&range);
     SendMessageW(input, EM_SCROLLCARET, 0, 0);
+    focus();
+}
+void Editor::toggleTask(uint32_t offset) {
+    if (!canToggleTask() || !textCurrent || !offset || offset + 1 >= cachedText.size() ||
+        cachedText[offset - 1] != L'[' || cachedText[offset + 1] != L']')
+        return;
+    auto mark = cachedText[offset];
+    if (mark != L' ' && mark != L'x' && mark != L'X')
+        return;
+    CHARRANGE selection{}, marker{(LONG)offset, (LONG)offset + 1};
+    POINT scroll{};
+    SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&selection);
+    SendMessageW(input, EM_GETSCROLLPOS, 0, (LPARAM)&scroll);
+    syncing = true;
+    SendMessageW(input, EM_STOPGROUPTYPING, 0, 0);
+    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&marker);
+    SendMessageW(input, EM_REPLACESEL, TRUE, (LPARAM)(mark == L' ' ? L"x" : L" "));
+    SendMessageW(input, EM_STOPGROUPTYPING, 0, 0);
+    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&selection);
+    SendMessageW(input, EM_SETSCROLLPOS, 0, (LPARAM)&scroll);
+    syncing = false;
+    KillTimer(panel, 2);
+    check();
     focus();
 }
 bool Editor::smartEnter() {
@@ -1862,7 +2090,9 @@ std::optional<FenceState> Editor::fenceAt(LONG start) {
     if (start < 0)
         return {};
     size_t anchor = std::min<size_t>(dirtyFrom, (size_t)start);
-    auto source = std::wstring_view(fenceSource);
+    // Only the unchanged prefix before dirtyFrom is consulted. It is
+    // identical in the captured source and the last analyzed revision.
+    auto source = std::wstring_view(cachedText);
     if ((size_t)start <= dirtyFrom && (size_t)start <= source.size()) {
         FenceState state;
         auto it =
@@ -2038,14 +2268,14 @@ void Editor::highlight() {
             std::wstring text((size_t)(end - start) + 1, L'\0');
             TEXTRANGEW get{{start, end}, text.data()};
             text.resize((size_t)SendMessageW(input, EM_GETTEXTRANGE, 0, (LPARAM)&get));
-            color(start, end, dark ? RGB(229, 233, 240) : RGB(32, 41, 56));
+            color(start, end, nativeColors(dark).text);
             auto paragraph = sourceParagraph(input, lineStart);
             auto logicalStart = paragraph ? paragraph->cpMin : lineStart;
             auto state = fenceAt(logicalStart);
 
-            if (highlighting && state)
+            if (highlighting && !contrastMode && state)
                 for (auto &span : syntaxSpans(text, *state, start != logicalStart)) {
-                    COLORREF colors[] = {dark ? RGB(144, 185, 255) : RGB(39, 95, 199),
+                    COLORREF colors[] = {nativeColors(dark).accent,
                                          dark ? RGB(220, 176, 132) : RGB(152, 74, 20),
                                          dark ? RGB(143, 170, 144) : RGB(72, 114, 76)};
                     color(start + (LONG)span.start, start + (LONG)(span.start + span.length),
@@ -2070,33 +2300,54 @@ void Editor::highlight() {
     paintFindHighlights();
     InvalidateRect(input, nullptr, FALSE);
 }
-void Editor::checkpoint() {
+void Editor::retireRecovery() {
     if (!recovery)
         return;
+    // Allocate the next checkpoint lazily. Recovery storage being unavailable
+    // must never turn a completed file save into an editor error.
+    auto old = std::move(recovery);
+    std::erase_if(retiredRecovery, [](auto &weak) { return weak.expired(); });
+    retiredRecovery.emplace_back(old);
+    if (!submitWork([old]() noexcept { old->clear(true); }))
+        old->clear(true);
+}
+void Editor::checkpoint() {
     if (saving || !ready || recoveryJob) {
         SetTimer(panel, 3, 500, nullptr);
         checkpointScheduled = true;
         return;
     }
     captureText();
-    auto state = recovery;
+    const bool dirty = modified();
+    if (!dirty && !recovery)
+        return;
     auto result = std::make_shared<Auxiliary>();
     result->revision = revision;
-    recoveryJob = result;
-    auto text = cachedText;
-    auto path = linkBase();
-    bool dirty = modified();
-    std::thread([state, result, text = std::move(text), path, dirty] {
+    if (!recovery) {
         try {
-            if (dirty)
-                state->write(text, path);
-            else
-                state->clear();
-        } catch (const std::exception &e) {
-            result->error = fromUtf8(e.what());
+            recovery = std::make_shared<DraftRecovery>();
+        } catch (const std::exception &error) {
+            result->error = fromUtf8(error.what());
+            result->done = true;
+            recoveryJob = result;
+            return;
         }
-        result->done.store(true, std::memory_order_release);
-    }).detach();
+    }
+    auto state = recovery;
+    auto text = dirty ? cachedText : std::wstring{};
+    auto path = linkBase();
+    recoveryJob = result;
+    startJob(result, [state, result, text = std::move(text), path, dirty] {
+        if (dirty)
+            state->write(text, path);
+        else
+            state->clear();
+    });
+}
+void Editor::discoverDrafts() {
+    auto result = std::make_shared<Auxiliary>();
+    discoveryJob = result;
+    startJob(result, [result] { result->drafts = DraftRecovery::list(); });
 }
 void Editor::recover() {
     if (auxiliary || !ready)
@@ -2111,14 +2362,7 @@ void Editor::recover() {
     result->kind = Auxiliary::Recover;
     result->revision = revision;
     auxiliary = result;
-    std::thread([result] {
-        try {
-            result->drafts = DraftRecovery::list();
-        } catch (const std::exception &e) {
-            result->error = fromUtf8(e.what());
-        }
-        result->done.store(true, std::memory_order_release);
-    }).detach();
+    startJob(result, [result] { result->drafts = DraftRecovery::list(); });
 }
 void Editor::exportDocument(bool print) {
     if (auxiliary || !ready || saving)
@@ -2183,72 +2427,54 @@ void Editor::exportDocument(bool print) {
         auto original = linkBase();
         HDC printer = dialog.hDC;
         result->printer = printer;
-        std::thread([result, text = std::move(text), original, printer] {
-            try {
-                auto document = parse(text, &result->cancel);
-                document.path = original;
-                printDocument(document, printer, result->path, &result->cancel);
-                result->changed = true;
-            } catch (const std::exception &e) {
-                result->error = fromUtf8(e.what());
-            }
+        startJob(result, [result, text = std::move(text), original, printer] {
+            auto document = parse(text, &result->cancel);
+            document.path = original;
+            printDocument(document, printer, result->path, &result->cancel);
+            result->changed = true;
             {
                 std::lock_guard lock(result->printerMutex);
                 DeleteDC(printer);
                 result->printer = nullptr;
             }
-            result->done.store(true, std::memory_order_release);
-        }).detach();
+        });
         return;
     }
-    wchar_t path[32768]{};
-    {
-        auto name = filePath.empty() ? L"Untitled.html" : filePath.stem().wstring() + L".html";
-        wcsncpy_s(path, name.c_str(), _TRUNCATE);
-        OPENFILENAMEW dialog{sizeof(dialog)};
-        dialog.hwndOwner = owner;
-        dialog.lpstrFile = path;
-        dialog.nMaxFile = 32768;
-        dialog.lpstrFilter = L"HTML document\0*.html\0";
-        dialog.lpstrDefExt = L"html";
-        dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if (!GetSaveFileNameW(&dialog))
+    auto target = chooseSaveTarget(
+        owner, filePath.empty() ? L"Untitled.html" : filePath.stem().wstring() + L".html", true);
+    if (!target)
+        return;
+    auto original = linkBase();
+    if (!original.empty()) {
+        std::error_code ec;
+        if (std::filesystem::equivalent(original, target->path, ec) ||
+            CompareStringOrdinal(std::filesystem::absolute(original).lexically_normal().c_str(), -1,
+                                 std::filesystem::absolute(target->path).lexically_normal().c_str(), -1,
+                                 TRUE) == CSTR_EQUAL) {
+            themedMessageBox(owner, L"Choose a separate HTML file to keep the Markdown source intact.",
+                             L"Export HTML", MB_OK | MB_ICONINFORMATION);
             return;
-        if (!filePath.empty()) {
-            std::error_code ec;
-            if (std::filesystem::equivalent(filePath, std::filesystem::path(path), ec) ||
-                CompareStringOrdinal(std::filesystem::absolute(filePath).lexically_normal().c_str(), -1,
-                                     std::filesystem::absolute(path).lexically_normal().c_str(), -1,
-                                     TRUE) == CSTR_EQUAL) {
-                themedMessageBox(owner, L"Choose a separate HTML file to keep the Markdown source intact.",
-                                 L"Export HTML", MB_OK | MB_ICONINFORMATION);
-                return;
-            }
         }
     }
     auto result = std::make_shared<Auxiliary>();
     result->kind = Auxiliary::Export;
-    result->path = path;
+    result->path = target->path;
     auxiliary = result;
     auto text = cachedText;
-    auto original = linkBase();
-    std::thread([result, text = std::move(text), original] {
-        try {
-            auto document = parse(text, &result->cancel);
-            document.path = original;
-            auto bytes = exportHtml(document);
-            if (result->cancel.load())
-                throw std::runtime_error("Export cancelled.");
-            FileBaseline expected = readBaseline(result->path);
-            auto saved = saveDraft(result->path, fromUtf8(bytes), expected, {}, true);
-            if (saved.status != SaveResult::Saved)
-                throw std::runtime_error("Could not export HTML. The destination may have changed.");
-            result->changed = true;
-        } catch (const std::exception &e) {
-            result->error = fromUtf8(e.what());
-        }
-        result->done.store(true, std::memory_order_release);
-    }).detach();
+    startJob(result, [result, text = std::move(text), original, target = std::move(*target)] {
+        FileBaseline expected = readBaseline(result->path);
+        if (!target.matches(expected.stamp))
+            throw std::runtime_error("The HTML destination changed. Export again to choose a destination.");
+        auto document = parse(text, &result->cancel);
+        document.path = original;
+        auto bytes = exportHtml(document);
+        if (result->cancel.load())
+            throw std::runtime_error("Export cancelled.");
+        auto saved = saveDraft(result->path, fromUtf8(bytes), expected, {}, true);
+        if (saved.status != SaveResult::Saved)
+            throw std::runtime_error("Could not export HTML. The destination may have changed.");
+        result->changed = true;
+    });
 }
 bool Editor::addImage(const std::filesystem::path &path) {
     auto ext = path.extension().wstring();
@@ -2270,18 +2496,7 @@ bool Editor::addImage(const std::filesystem::path &path) {
     result->kind = Auxiliary::Image;
     auxiliary = result;
     auto document = filePath;
-    std::thread([result, path, document] {
-        try {
-            result->path = copyImageAsset(path, document);
-        } catch (const std::exception &e) {
-            result->error = fromUtf8(e.what());
-        }
-        result->done.store(true, std::memory_order_release);
-        if (result->cancel.load() && !result->path.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(result->path, ec);
-        }
-    }).detach();
+    startJob(result, [result, path, document] { result->path = copyImageAsset(path, document); });
     return true;
 }
 bool Editor::pasteImage() {
@@ -2326,7 +2541,7 @@ bool Editor::pasteImage() {
     result->kind = Auxiliary::Image;
     auxiliary = result;
     auto document = filePath;
-    std::thread([result, document, bytes = std::move(bytes), isPng]() mutable {
+    startJob(result, [result, document, bytes = std::move(bytes), isPng]() mutable {
         HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         try {
             using Microsoft::WRL::ComPtr;
@@ -2403,15 +2618,18 @@ bool Editor::pasteImage() {
         }
         if (SUCCEEDED(com))
             CoUninitialize();
-        result->done.store(true, std::memory_order_release);
-        if (result->cancel.load() && !result->path.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(result->path, ec);
-        }
-    }).detach();
+    });
     return true;
 }
 void Editor::toolsPoll() {
+    if (discoveryJob && discoveryJob->done.load(std::memory_order_acquire)) {
+        auto found = std::move(discoveryJob);
+        bool show = !found->drafts.empty() && recoveredSnapshot.empty();
+        if (recoveryAvailable != show) {
+            recoveryAvailable = show;
+            layout();
+        }
+    }
     if (recoveryJob && recoveryJob->done.load(std::memory_order_acquire)) {
         auto result = std::move(recoveryJob);
         if (!result->error.empty() && !recoveryErrorShown) {
@@ -2435,18 +2653,16 @@ void Editor::toolsPoll() {
                    auxiliary->kind == Auxiliary::Restore))
         return;
     auto result = std::move(auxiliary);
-    if (result->cancel.load() && !result->changed) {
-        if (result->kind == Auxiliary::Image && !result->path.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(result->path, ec);
-        }
+    if (result->cancel.load() && !result->changed)
         return;
-    }
     if (!result->error.empty()) {
         themedMessageBox(owner, result->error.c_str(), L"Markdown editor", MB_OK | MB_ICONERROR);
         return;
     }
-    if (result->kind == Auxiliary::Image) {
+    if (result->kind == Auxiliary::Statistics) {
+        if (result->revision == revision)
+            themedMessageBox(owner, result->text.c_str(), L"Document statistics", MB_OK);
+    } else if (result->kind == Auxiliary::Image) {
         if (preview)
             togglePreview();
         captureText();
@@ -2480,13 +2696,9 @@ void Editor::toolsPoll() {
             return;
         if (preview)
             togglePreview();
-        updating = true;
-        auto text = editText(decode(result->baseline.bytes));
-        SETTEXTEX set{ST_DEFAULT, 1200};
-        SendMessageW(input, EM_SETTEXTEX, (WPARAM)&set, (LPARAM)text.c_str());
-        SendMessageW(input, EM_EMPTYUNDOBUFFER, 0, 0);
-        updating = false;
-        baseline = std::move(result->baseline);
+        auto text = std::move(result->text);
+        setSourceText(text);
+        baseline = std::make_shared<FileBaseline>(std::move(result->baseline));
         baselineText = cachedText = std::move(text);
         resetCapture();
         diskStamp = result->stamp;
@@ -2495,48 +2707,47 @@ void Editor::toolsPoll() {
         needsFirstSave = false;
         ++revision;
         dirtyFrom = 0;
-        rendered = result->document;
-        PostMessageW(owner, EditorSaved, 0, 0);
-        check();
-        title();
-        if (recovery) {
-            auto state = recovery;
-            retiredRecovery.push_back(state);
-            recovery = std::make_shared<DraftRecovery>();
-            std::thread([state] { state->clear(true); }).detach();
+        if (job && job->kind == Job::Validate) {
+            job->cancel = true;
+            job.reset();
         }
+        acceptAnalysis(*result);
+        PostMessageW(owner, EditorSaved, 0, 0);
+        title();
+        retireRecovery();
     } else if (result->kind == Auxiliary::Recover) {
         if (result->revision != revision || modified() || saving)
             return;
         if (result->drafts.empty()) {
+            recoveryAvailable = false;
+            layout();
             themedMessageBox(owner, L"No recoverable drafts were found.", L"Recover draft", MB_OK);
             return;
         }
-        HMENU menu = CreatePopupMenu();
-        for (size_t i = 0; i < result->drafts.size(); ++i) {
-            auto &d = result->drafts[i];
-            auto label = d.original.empty() ? L"Untitled" : d.original.wstring();
-            AppendMenuW(menu, MF_STRING, i + 1, label.c_str());
+        std::vector<std::pair<std::wstring, std::wstring>> entries;
+        for (const auto &draft : result->drafts) {
+            FILETIME utc{(DWORD)draft.modified, (DWORD)(draft.modified >> 32)}, local{};
+            SYSTEMTIME date{};
+            FileTimeToLocalFileTime(&utc, &local);
+            FileTimeToSystemTime(&local, &date);
+            wchar_t stamp[80]{};
+            swprintf_s(stamp, L"%04d-%02d-%02d %02d:%02d  ·  %llu KB  ·  ", date.wYear, date.wMonth,
+                       date.wDay, date.wHour, date.wMinute, (draft.bytes + 1023) / 1024);
+            auto name = draft.original.empty() ? L"Untitled" : draft.original.filename().wstring();
+            if (draft.original.empty() && !draft.excerpt.empty())
+                name += L" — " + draft.excerpt;
+            entries.emplace_back(stamp + name, draft.original.wstring() + L"\r\n" + draft.excerpt);
         }
-        POINT point;
-        GetCursorPos(&point);
-        auto choice = trackMenu(menu, 0, point.x, point.y);
-        DestroyMenu(menu);
-        if (!choice)
+        auto choice = chooseItem(owner, L"Recover draft", L"Recover", entries.size(),
+                                 [&](size_t i) { return PickerItem{entries[i].first, entries[i].second}; });
+        if (!choice || modified() || saving || result->revision != revision)
             return;
-        auto selected = result->drafts[choice - 1].snapshot;
+        auto selected = result->drafts[*choice].snapshot;
         auto restore = std::make_shared<Auxiliary>();
         restore->kind = Auxiliary::Restore;
         restore->revision = revision;
         auxiliary = restore;
-        std::thread([restore, selected] {
-            try {
-                restore->drafts.push_back(DraftRecovery::read(selected));
-            } catch (const std::exception &e) {
-                restore->error = fromUtf8(e.what());
-            }
-            restore->done.store(true, std::memory_order_release);
-        }).detach();
+        startJob(restore, [restore, selected] { restore->drafts.push_back(DraftRecovery::read(selected)); });
     } else if (result->kind == Auxiliary::Restore) {
         if (result->revision != revision || modified() || saving || result->drafts.empty())
             return;
@@ -2546,15 +2757,13 @@ void Editor::toolsPoll() {
                 "This recovery file contains null characters and cannot be edited safely.");
         if (preview)
             togglePreview();
-        updating = true;
-        SETTEXTEX set{ST_DEFAULT, 1200};
-        SendMessageW(input, EM_SETTEXTEX, (WPARAM)&set, (LPARAM)draft.text.c_str());
-        SendMessageW(input, EM_EMPTYUNDOBUFFER, 0, 0);
-        updating = false;
+        setSourceText(draft.text);
         recoveredSnapshot = draft.snapshot;
+        recoveryAvailable = false;
+        layout();
         recoveredBase = draft.original;
         filePath.clear();
-        baseline = {};
+        baseline = std::make_shared<FileBaseline>();
         baselineText.clear();
         cachedText = std::move(draft.text);
         resetCapture();
@@ -2572,10 +2781,19 @@ void Editor::toolsPoll() {
     }
 }
 bool Editor::key(WPARAM key) {
-    if ((key == VK_ESCAPE || key == VK_F3) && SendMessageW(owner, EditorFindKey, key, 0)) return true;
+    if ((key == VK_ESCAPE || key == VK_F3) && SendMessageW(owner, EditorFindKey, key, 0))
+        return true;
     bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
     if (GetKeyState(VK_MENU) < 0)
         return false;
+    if (ctrl && shift && key == 'D') {
+        command(64);
+        return true;
+    }
+    if (ctrl && shift && key == 'R') {
+        recover();
+        return true;
+    }
     if (ctrl && shift && key == 'O') {
         outline();
         return true;
@@ -2589,6 +2807,20 @@ bool Editor::key(WPARAM key) {
             return true;
         SendMessageW(input, EM_PASTESPECIAL, CF_UNICODETEXT, 0);
         return true;
+    }
+    if (ctrl && !shift && key == VK_RETURN && GetFocus() == input && canToggleTask()) {
+        CHARRANGE selection{};
+        SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&selection);
+        auto paragraph = sourceParagraph(input, selection.cpMin);
+        if (paragraph) {
+            auto &tasks = rendered->tasks;
+            auto next = std::lower_bound(tasks.begin(), tasks.end(), (uint32_t)paragraph->cpMin,
+                                         [](const TaskAnchor &t, uint32_t pos) { return t.source < pos; });
+            if (next != tasks.end() && next->source < (uint32_t)paragraph->cpMax) {
+                toggleTask(next->source);
+                return true;
+            }
+        }
     }
     if (!ctrl && key == VK_RETURN && GetFocus() == input) {
         if (shift) {
@@ -2741,26 +2973,27 @@ void Editor::paintScrollbars(HWND window, HDC target) const {
         MapWindowPoints(nullptr, panel, (POINT *)&bounds, 2);
         OffsetViewportOrgEx(dc, bounds.left, bounds.top, nullptr);
     }
-    auto bg = CreateSolidBrush(dark ? RGB(16, 19, 25) : RGB(250, 251, 253));
+    auto bg = CreateSolidBrush(nativeColors(dark).background);
     LONG style = GetWindowLongW(window, GWL_STYLE);
     for (int axis : {SB_VERT, SB_HORZ}) {
         if (!(style & (axis == SB_VERT ? WS_VSCROLL : WS_HSCROLL)))
             continue;
         auto track = scrollTrack(window, axis);
         SCROLLBARINFO state{sizeof(state)};
-        bool unavailable = GetScrollBarInfo(window, axis == SB_VERT ? OBJID_VSCROLL : OBJID_HSCROLL, &state) &&
-                           (state.rgstate[0] & STATE_SYSTEM_UNAVAILABLE);
+        bool unavailable =
+            GetScrollBarInfo(window, axis == SB_VERT ? OBJID_VSCROLL : OBJID_HSCROLL, &state) &&
+            (state.rgstate[0] & STATE_SYSTEM_UNAVAILABLE);
         SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE};
-        bool visible = !unavailable && GetScrollInfo(window, axis, &info) &&
-                       info.nMax - info.nMin + 1 > (int)info.nPage;
+        bool visible =
+            !unavailable && GetScrollInfo(window, axis, &info) && info.nMax - info.nMin + 1 > (int)info.nPage;
         auto thumb = scrollThumb(window, axis);
         bool active = scrollWindow == window && scrollAxis == axis;
         RECT bounds{};
         GetWindowRect(window, &bounds);
         MapWindowPoints(nullptr, panel, (POINT *)&bounds, 2);
-        std::array<int64_t, 14> key{track.left, track.top, track.right, track.bottom,
-                                   thumb.left, thumb.top, thumb.right, thumb.bottom,
-                                   bounds.left, bounds.top, visible, active, dark, dpi};
+        std::array<int64_t, 14> key{track.left, track.top,   track.right,  track.bottom, thumb.left,
+                                    thumb.top,  thumb.right, thumb.bottom, bounds.left,  bounds.top,
+                                    visible,    active,      dark,         dpi};
         auto &cached = paintedScrollbars[(window == input ? 0 : 2) + (axis == SB_VERT ? 0 : 1)];
         bool markers = window == input && axis == SB_VERT && searchResults;
         if (!target && !markers && cached == key)
@@ -2770,8 +3003,10 @@ void Editor::paintScrollbars(HWND window, HDC target) const {
         ChromePaint buffered(dc, track);
         auto trackDC = buffered.dc();
         if (!target) {
-            if (markers) cached.reset();
-            else cached = key;
+            if (markers)
+                cached.reset();
+            else
+                cached = key;
         }
 #ifdef VMD_TESTING
         ++scrollbarPaints;
@@ -2782,18 +3017,20 @@ void Editor::paintScrollbars(HWND window, HDC target) const {
         if (window == input && axis == SB_VERT && searchResults) {
             auto marker = CreateSolidBrush(RGB(231, 181, 75));
             for (auto y : searchMarkerRows) {
-                RECT tick{track.left, track.top + y, track.right, track.top + y + std::max(1, MulDiv(2, dpi, 96))};
+                RECT tick{track.left, track.top + y, track.right,
+                          track.top + y + std::max(1, MulDiv(2, dpi, 96))};
                 FillRect(trackDC, &tick, marker);
             }
             DeleteObject(marker);
             if (searchActiveRow >= 0) {
                 int y = track.top + searchActiveRow;
                 RECT tick{track.left, y, track.right, y + std::max(2, MulDiv(3, dpi, 96))};
-                marker = CreateSolidBrush(RGB(231, 150, 50)); FillRect(trackDC, &tick, marker); DeleteObject(marker);
+                marker = CreateSolidBrush(RGB(231, 150, 50));
+                FillRect(trackDC, &tick, marker);
+                DeleteObject(marker);
             }
         }
-        auto brush = CreateSolidBrush(active ? (dark ? RGB(144, 185, 255) : RGB(39, 95, 199))
-                                             : (dark ? RGB(146, 158, 175) : RGB(102, 117, 138)));
+        auto brush = CreateSolidBrush(active ? (nativeColors(dark).accent) : (nativeColors(dark).muted));
         auto oldBrush = SelectObject(trackDC, brush);
         auto oldPen = SelectObject(trackDC, GetStockObject(NULL_PEN));
         int diameter = std::max(2, MulDiv(6, dpi, 96));
@@ -2825,9 +3062,14 @@ void Editor::paintLineNumbers(HDC target) const {
     RECT gutter{MulDiv(12, dpi, 96), client.top, client.left, client.bottom};
     POINT scroll{};
     SendMessageW(input, EM_GETSCROLLPOS, 0, (LPARAM)&scroll);
-    std::array<uint64_t, 8> state{revision, (uint64_t)scroll.y, (uint64_t)client.left,
-                                 (uint64_t)client.top, (uint64_t)client.right,
-                                 (uint64_t)client.bottom, dpi, dark};
+    std::array<uint64_t, 8> state{revision,
+                                  (uint64_t)scroll.y,
+                                  (uint64_t)client.left,
+                                  (uint64_t)client.top,
+                                  (uint64_t)client.right,
+                                  (uint64_t)client.bottom,
+                                  dpi,
+                                  dark};
     // Rich Edit sends paint/timer/scroll messages even at an unchanged boundary.
     // Only a parent paint (exposure) or a changed viewport/text needs presentation.
     if (!target && (paintedLineNumbers == state || !IsWindowVisible(input)))
@@ -2843,15 +3085,14 @@ void Editor::paintLineNumbers(HDC target) const {
         FillRect(dc, &gutter, background);
         SelectObject(dc, mono);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, dark ? RGB(146, 158, 175) : RGB(102, 117, 138));
+        SetTextColor(dc, nativeColors(dark).muted);
         Microsoft::WRL::ComPtr<IRichEditOle> ole;
         SendMessageW(input, EM_GETOLEINTERFACE, 0, (LPARAM)ole.GetAddressOf());
         Microsoft::WRL::ComPtr<ITextDocument> document;
         Microsoft::WRL::ComPtr<ITextRange> range;
         LONG first = (LONG)SendMessageW(input, EM_GETFIRSTVISIBLELINE, 0, 0);
         LONG at = (LONG)SendMessageW(input, EM_LINEINDEX, first, 0);
-        if (at >= 0 && ole && SUCCEEDED(ole.As(&document)) &&
-            SUCCEEDED(document->Range(at, at, &range))) {
+        if (at >= 0 && ole && SUCCEEDED(ole.As(&document)) && SUCCEEDED(document->Range(at, at, &range))) {
             LONG number = 0, start = 0, end = 0;
             // TOM paragraph indices count hard line breaks, never display wraps.
             if (SUCCEEDED(range->GetIndex(tomParagraph, &number)) &&
@@ -2860,7 +3101,7 @@ void Editor::paintLineNumbers(HDC target) const {
                 range->GetEnd(&end);
                 TEXTMETRICW metrics{};
                 GetTextMetricsW(dc, &metrics);
-                for (LONG line = first; ; ++line) {
+                for (LONG line = first;; ++line) {
                     LONG offset = (LONG)SendMessageW(input, EM_LINEINDEX, line, 0);
                     if (offset < 0)
                         break;
@@ -2879,8 +3120,7 @@ void Editor::paintLineNumbers(HDC target) const {
                     if (offset != start)
                         continue;
                     auto label = std::to_wstring(number);
-                    RECT row{gutter.left, y, gutter.right - MulDiv(10, dpi, 96),
-                             y + metrics.tmHeight};
+                    RECT row{gutter.left, y, gutter.right - MulDiv(10, dpi, 96), y + metrics.tmHeight};
                     DrawTextW(dc, label.c_str(), (int)label.size(), &row,
                               DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
                 }
@@ -2970,11 +3210,11 @@ LRESULT CALLBACK Editor::inputProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, 
                 SendMessageW(window, EM_PASTESPECIAL, CF_UNICODETEXT, 0);
             return 0;
         }
+        CHARRANGE before{};
         if (window == editor->input && (msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_CUT ||
-                                        msg == WM_CLEAR || msg == EM_REPLACESEL)) {
-            CHARRANGE range;
-            SendMessageW(window, EM_EXGETSEL, 0, (LPARAM)&range);
-            editor->changeFrom = (size_t)std::max(0L, range.cpMin - 1);
+                                        msg == WM_CLEAR || msg == EM_REPLACESEL || msg == EM_PASTESPECIAL)) {
+            SendMessageW(window, EM_EXGETSEL, 0, (LPARAM)&before);
+            editor->changeFrom = (size_t)std::max(0L, before.cpMin - 1);
             if (msg == WM_KEYDOWN && GetKeyState(VK_CONTROL) < 0 && (wp == 'Z' || wp == 'Y'))
                 editor->changeFrom = 0;
             if (msg == WM_CHAR && (wp == 26 || wp == 25))
@@ -2993,15 +3233,13 @@ LRESULT CALLBACK Editor::inputProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, 
                 FAILED(selection->GetFlags(&flags)) || (flags & tomSelOvertype))
                 track = false;
         }
-        CHARRANGE before{};
         uint64_t oldRevision = editor->revision;
         bool priorMutation = editor->localMutation;
-        if (track) {
-            SendMessageW(window, EM_EXGETSEL, 0, (LPARAM)&before);
+        if (track)
             editor->localMutation = true;
-        }
         if (window == editor->input && !editor->updating &&
-            (track || msg == WM_KEYDOWN || msg == WM_SETTEXT || msg == EM_SETTEXTEX || msg == EM_UNDO || msg == EM_REDO))
+            (track || msg == WM_KEYDOWN || msg == WM_SETTEXT || msg == EM_SETTEXTEX || msg == EM_UNDO ||
+             msg == EM_REDO))
             editor->clearFindHighlights();
         auto result = DefSubclassProc(window, msg, wp, lp);
         if (window == editor->input && msg == WM_SETFOCUS)
@@ -3012,7 +3250,8 @@ LRESULT CALLBACK Editor::inputProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, 
             editor->paintFindHighlights();
         if (scrollable && (msg == WM_SIZE || msg == WM_STYLECHANGED || msg == WM_WINDOWPOSCHANGED)) {
             editor->updateScrollRegion(window);
-            if (window == editor->input) editor->projectFindMarkers();
+            if (window == editor->input)
+                editor->projectFindMarkers();
         }
         if (scrollable &&
             (msg == WM_PAINT || msg == WM_TIMER || msg == WM_NCACTIVATE || msg == WM_SETREDRAW ||
@@ -3159,9 +3398,11 @@ LRESULT Editor::message(UINT msg, WPARAM wp, LPARAM lp) {
                 splitWidth = std::clamp((double)GET_X_LPARAM(lp) / std::max(1L, r.right), .1, .9);
             else
                 splitHeight = std::clamp((double)(GET_Y_LPARAM(lp) - headerHeight()) /
-                                         std::max(1L, r.bottom - headerHeight()), .1, .9);
+                                             std::max(1L, r.bottom - headerHeight()),
+                                         .1, .9);
             auto requested = splitBounds();
-            if (EqualRect(&previous, &requested)) return 0;
+            if (EqualRect(&previous, &requested))
+                return 0;
             SendMessageW(owner, EditorResizeSplit, 0, 0);
             auto next = splitMargin();
             RECT dirty{};
@@ -3184,7 +3425,8 @@ LRESULT Editor::message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CAPTURECHANGED:
         if (draggingSplit) {
             draggingSplit = false;
-            if (msg != WM_CAPTURECHANGED && GetCapture() == panel) ReleaseCapture();
+            if (msg != WM_CAPTURECHANGED && GetCapture() == panel)
+                ReleaseCapture();
             return 0;
         }
         if (scrollWindow) {
@@ -3266,29 +3508,48 @@ LRESULT Editor::message(UINT msg, WPARAM wp, LPARAM lp) {
         GetCursorPos(&point);
         ScreenToClient(item.hwndItem, &point);
         bool hover = PtInRect(&r, point), pressed = (item.itemState & ODS_SELECTED) != 0;
-        auto base = dark ? RGB(16, 19, 25) : RGB(250, 251, 253);
+        auto base = nativeColors(dark).background;
         SetDCBrushColor(dc, base);
         FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
-        auto fill = dark ? (pressed ? RGB(48, 65, 90)
-                            : hover ? RGB(46, 59, 78)
-                                    : RGB(28, 34, 45))
-                         : (pressed ? RGB(209, 223, 248)
-                            : hover ? RGB(230, 237, 250)
-                                    : RGB(255, 255, 255));
+        auto &colors = nativeColors(dark);
+        auto fill = pressed ? colors.pressed : hover ? colors.hover : colors.panel;
+        auto id = item.CtlID;
+        bool active = (id == Source && !preview && !live) || (id == Live && live) ||
+                      (id == Preview && preview) || id == Recover || (id == Warnings && expanded);
+        if (active && !pressed)
+            fill = nativeColors(dark).active;
+        if (contrastMode && active)
+            fill = GetSysColor(COLOR_HIGHLIGHT);
         auto oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
         auto oldPen = SelectObject(dc, GetStockObject(DC_PEN));
         SetDCBrushColor(dc, fill);
-        SetDCPenColor(dc, item.itemState & ODS_FOCUS ? (dark ? RGB(144, 185, 255) : RGB(39, 95, 199))
-                                                     : (dark ? RGB(48, 58, 73) : RGB(220, 226, 235)));
+        SetDCPenColor(dc,
+                      item.itemState & ODS_FOCUS ? (nativeColors(dark).accent) : (nativeColors(dark).border));
         int radius = MulDiv(8, dpi, 96);
         RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
         SelectObject(dc, oldBrush);
         SelectObject(dc, oldPen);
         auto oldFont = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, item.itemState & ODS_DISABLED ? (dark ? RGB(146, 158, 175) : RGB(102, 117, 138))
-                                                       : (dark ? RGB(229, 233, 240) : RGB(32, 41, 56)));
-        auto text = windowText(item.hwndItem);
+        SetTextColor(dc,
+                     item.itemState & ODS_DISABLED ? (nativeColors(dark).muted) : (nativeColors(dark).text));
+        if (contrastMode && active)
+            SetTextColor(dc, GetSysColor(COLOR_HIGHLIGHTTEXT));
+        auto text = id == Warnings ? windowText(item.hwndItem) : std::wstring(labels[id - 1]);
+        if (id == BoldAction || id == ItalicAction || id == UnderlineAction) {
+            auto &styled = styleFonts[id == BoldAction ? 0 : id == ItalicAction ? 1 : 2];
+            if (!styled) {
+                LOGFONTW spec{};
+                GetObjectW(font, sizeof(spec), &spec);
+                spec.lfWeight = id == BoldAction ? FW_BOLD : FW_NORMAL;
+                spec.lfItalic = id == ItalicAction;
+                spec.lfUnderline = id == UnderlineAction;
+                styled = CreateFontIndirectW(&spec);
+            }
+            if (styled)
+                SelectObject(dc, styled);
+            text.resize(1);
+        }
         DrawTextW(dc, text.c_str(), (int)text.size(), &r,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, oldFont);
@@ -3308,7 +3569,7 @@ LRESULT Editor::message(UINT msg, WPARAM wp, LPARAM lp) {
             auto at = SendMessageW(warningList, LB_GETCURSEL, 0, 0);
             if (at >= 0 && (size_t)at < diagnostics.size() && checkedRevision == revision) {
                 preview = false;
-                SetWindowTextW(buttons[1], L"Preview");
+                refreshModes();
                 CHARRANGE range{(LONG)diagnostics[at].offset,
                                 (LONG)(diagnostics[at].offset + diagnostics[at].length)};
                 SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&range);
@@ -3333,6 +3594,10 @@ LRESULT Editor::message(UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(panel, 3);
             checkpointScheduled = false;
             checkpoint();
+        }
+        if (wp == 6) {
+            KillTimer(panel, 6);
+            discoverDrafts();
         }
         if (wp == 5) {
             KillTimer(panel, 5);
@@ -3372,582 +3637,13 @@ LRESULT Editor::message(UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
     }
     case WM_CTLCOLORLISTBOX:
-        SetTextColor((HDC)wp, dark ? RGB(229, 233, 240) : RGB(32, 41, 56));
-        SetBkColor((HDC)wp, dark ? RGB(16, 19, 25) : RGB(250, 251, 253));
+        SetTextColor((HDC)wp, nativeColors(dark).text);
+        SetBkColor((HDC)wp, nativeColors(dark).background);
         return (LRESULT)background;
     }
     return DefWindowProcW(panel, msg, wp, lp);
 }
 #ifdef VMD_TESTING
-void Editor::verify() {
-    auto require = [](bool value, const char *message) {
-        if (!value)
-            throw std::runtime_error(message);
-    };
-    position(78);
-    RedrawWindow(panel, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
-    struct ToolbarActivity {
-        unsigned hides = 0, moves = 0, paints = 0;
-    } activity;
-    auto watchToolbar = [](HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR,
-                           DWORD_PTR data) -> LRESULT {
-        auto &counts = *(ToolbarActivity *)data;
-        if (message == WM_SHOWWINDOW && !wp)
-            ++counts.hides;
-        if (message == WM_WINDOWPOSCHANGED) {
-            auto &position = *(WINDOWPOS *)lp;
-            if (!(position.flags & SWP_NOMOVE) || !(position.flags & SWP_NOSIZE))
-                ++counts.moves;
-        }
-        if (message == WM_PAINT)
-            ++counts.paints;
-        return DefSubclassProc(window, message, wp, lp);
-    };
-    for (auto button : buttons)
-        require(SetWindowSubclass(button, watchToolbar, 42, (DWORD_PTR)&activity) != FALSE,
-                "watch toolbar refresh activity");
-    for (int refresh = 0; refresh < 3; ++refresh) {
-        position(78);
-        for (auto button : buttons)
-            UpdateWindow(button);
-    }
-    for (auto button : buttons)
-        RemoveWindowSubclass(button, watchToolbar, 42);
-    require(activity.hides == 0, "preview layout keeps toolbar buttons visible");
-    require(activity.moves == 0, "preview layout keeps toolbar geometry stable");
-    require(activity.paints == 0, "preview layout does not repaint unchanged toolbar buttons");
-    paintLineNumbers();
-    auto gutterPaints = lineNumberPaints;
-    for (int refresh = 0; refresh < 20; ++refresh)
-        paintScrollbars(input);
-    require(lineNumberPaints == gutterPaints, "unchanged scrollbar refreshes do not repaint line numbers");
-    // Exercise parent-owned tracks without involving document parsing or undo.
-    std::wstring overflow;
-    for (int i = 0; i < 150; ++i)
-        overflow += std::wstring(200, L'x') + L"\r";
-    updating = true;
-    SetWindowTextW(input, overflow.c_str());
-    struct ScrollPaintProbe {
-        Editor *editor;
-        unsigned calls = 0;
-        bool clipped = true;
-    } scrollPaint{this};
-    auto watchScroll = [](HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR,
-                          DWORD_PTR data) -> LRESULT {
-        auto &probe = *(ScrollPaintProbe *)data;
-        if (message == EM_SETSCROLLPOS || message == EM_LINESCROLL || message == WM_MOUSEWHEEL) {
-            ++probe.calls;
-            auto region = CreateRectRgn(0, 0, 0, 0);
-            probe.clipped &= GetWindowRgn(window, region) != ERROR;
-            for (int axis : {SB_VERT, SB_HORZ}) {
-                auto track = probe.editor->scrollTrack(window, axis);
-                probe.clipped &=
-                    !PtInRegion(region, (track.left + track.right) / 2, (track.top + track.bottom) / 2);
-            }
-            DeleteObject(region);
-        }
-        return DefSubclassProc(window, message, wp, lp);
-    };
-    // Observe clipping at the native scroll handler, before any themed repaint.
-    RemoveWindowSubclass(input, inputProc, 1);
-    require(SetWindowSubclass(input, watchScroll, 43, (DWORD_PTR)&scrollPaint) != FALSE,
-            "watch native scrollbar painting");
-    require(SetWindowSubclass(input, inputProc, 1, (DWORD_PTR)this) != FALSE,
-            "restore editor above scrollbar clipping probe");
-    for (bool night : {true, false}) {
-        theme(night, 96);
-        for (int axis : {SB_VERT, SB_HORZ}) {
-            SCROLLINFO info{sizeof(info), SIF_ALL};
-            require(GetScrollInfo(input, axis, &info) && info.nMax > (int)info.nPage,
-                    "source has scrollable themed track");
-            auto thumb = scrollThumb(input, axis);
-            auto sampleThumb = [&](RECT rectangle) {
-                HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen);
-                RECT bounds{};
-                GetWindowRect(input, &bounds);
-                auto bitmap =
-                    CreateCompatibleBitmap(screen, bounds.right - bounds.left, bounds.bottom - bounds.top);
-                auto old = SelectObject(dc, bitmap);
-                paintScrollbars(input, dc);
-                auto color = GetPixel(dc, (rectangle.left + rectangle.right) / 2,
-                                      (rectangle.top + rectangle.bottom) / 2);
-                SelectObject(dc, old);
-                DeleteObject(bitmap);
-                DeleteDC(dc);
-                ReleaseDC(nullptr, screen);
-                return color;
-            };
-            auto color = sampleThumb(thumb);
-            require(color == (night ? RGB(146, 158, 175) : RGB(102, 117, 138)),
-                    "source scrollbar matches reader muted palette");
-            RECT bounds{};
-            GetWindowRect(input, &bounds);
-            POINT start{bounds.left + (thumb.left + thumb.right) / 2,
-                        bounds.top + (thumb.top + thumb.bottom) / 2};
-            ScreenToClient(panel, &start);
-            SendMessageW(panel, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(start.x, start.y));
-            auto track = scrollTrack(input, axis);
-            POINT end{bounds.left + track.right, bounds.top + track.bottom};
-            ScreenToClient(panel, &end);
-            SendMessageW(panel, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(end.x, end.y));
-            GetScrollInfo(input, axis, &info);
-            require(info.nPos > info.nMin, "themed scrollbar drag scrolls source");
-            thumb = scrollThumb(input, axis);
-            color = sampleThumb(thumb);
-            require(color == (night ? RGB(144, 185, 255) : RGB(39, 95, 199)),
-                    "dragged scrollbar matches reader accent palette");
-            SendMessageW(panel, WM_LBUTTONUP, 0, MAKELPARAM(end.x, end.y));
-            require(!scrollWindow && GetCapture() != panel, "parent-owned scrollbar releases capture");
-            if (axis == SB_VERT) {
-                for (int boundary : {SB_TOP, SB_BOTTOM}) {
-                    SendMessageW(input, WM_VSCROLL, boundary, 0);
-                    UpdateWindow(input);
-                    paintLineNumbers();
-                    auto boundaryPaints = lineNumberPaints;
-                    auto boundaryScrollbarPaints = scrollbarPaints;
-                    for (int wheel = 0; wheel < 12; ++wheel) {
-                        SendMessageW(input, WM_MOUSEWHEEL,
-                                     MAKEWPARAM(0, boundary == SB_TOP ? WHEEL_DELTA : -WHEEL_DELTA), 0);
-                        UpdateWindow(input);
-                    }
-                    require(lineNumberPaints == boundaryPaints,
-                            "wheel input at source edges does not repaint unchanged line numbers");
-                    require(scrollbarPaints == boundaryScrollbarPaints,
-                            "wheel input at source edges does not repaint unchanged scrollbars");
-                }
-            }
-            POINT origin{};
-            SendMessageW(input, EM_SETSCROLLPOS, 0, (LPARAM)&origin);
-            SendMessageW(input, EM_LINESCROLL, 0, 2);
-            SendMessageW(input, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
-            SendMessageW(input, EM_SETSCROLLPOS, 0, (LPARAM)&origin);
-        }
-    }
-    RemoveWindowSubclass(input, watchScroll, 43);
-    require(scrollPaint.calls >= 16 && scrollPaint.clipped,
-            "native scrollbar regions remain invisible inside every scroll handler");
-    SetWindowTextW(input, L"");
-    SendMessageW(input, EM_EMPTYUNDOBUFFER, 0, 0);
-    updating = false;
-    replace(insertMarkdown(L"", 0, 0, Insert::Bold));
-    captureText();
-    require(cachedText == L"**bold text**", "native helper inserts plain Markdown");
-    SendMessageW(input, EM_UNDO, 0, 0);
-    captureText();
-    require(cachedText.empty() && !modified(), "helper single undo restores clean draft");
-    SendMessageW(input, EM_REDO, 0, 0);
-    captureText();
-    require(cachedText == L"**bold text**", "helper redo");
-    replace(insertMarkdown(cachedText, cachedText.size(), cachedText.size(), Insert::Table, 2, 2));
-    captureText();
-    require(cachedText.find(L"\n\n| Header 1 | Header 2 |") != cachedText.npos, "native multiline insertion");
-    check(true);
-    auto deadline = GetTickCount64() + 10000;
-    while (!preview && GetTickCount64() < deadline) {
-        poll();
-        Sleep(1);
-    }
-    require(preview && rendered && !rendered->blocks.empty(), "async draft preview");
-    togglePreview();
-    SendMessageW(input, EM_UNDO, 0, 0);
-    captureText();
-    require(cachedText == L"**bold text**", "preview preserves undo history");
-    auto retained = cachedText;
-    theme(true, 216);
-    captureText();
-    require(cachedText == retained, "theme and DPI preserve draft");
-    theme(false, 96);
-    highlight();
-    SendMessageW(input, EM_UNDO, 0, 0);
-    captureText();
-    require(cachedText.empty(), "theme and highlighting do not add undo entries");
-    SendMessageW(input, EM_REDO, 0, 0);
-    captureText();
-    require(cachedText == retained, "highlight preserves redo history");
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"Title\r\n=====\r\n\r\nAfter");
-    SendMessageW(input, EM_EMPTYUNDOBUFFER, 0, 0);
-    CHARRANGE headingCaret{2, 2};
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&headingCaret);
-    insert(Insert::Heading, 0);
-    captureText();
-    require(cachedText == L"Title\n\nAfter", "058 native Normal text removes the Setext underline");
-    SendMessageW(input, EM_UNDO, 0, 0);
-    captureText();
-    require(cachedText == L"Title\n=====\n\nAfter", "058 heading conversion is one undo operation");
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"# Title\r\n---");
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&headingCaret);
-    insert(Insert::Heading, 0);
-    captureText();
-    require(cachedText == L"Title\n\n---",
-            "061 native Normal text separates a following rule from the converted paragraph");
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"Before\r\n\r\n![](image.png)\r\nTitle\r\n===\r\n\r\n#");
-    captureText();
-    headings = sourceOutline(cachedText);
-    outlineRevision = revision;
-    require(headings.size() == 2, "059 native outline includes a text-free heading");
-    sourceAtHeading(0);
-    CHARRANGE outlineCaret{};
-    SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&outlineCaret);
-    require(outlineCaret.cpMin == 8 && outlineCaret.cpMax == 8,
-            "059 outline navigation targets the first line of an image-led heading");
-    sourceAtHeading(1);
-    SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&outlineCaret);
-    require((size_t)outlineCaret.cpMin == cachedText.find(L'#'),
-            "059 outline navigation targets the empty heading marker");
-    for (bool night : {false, true}) {
-        theme(night, 96);
-        auto outlineRows = sourceOutline(L"# Before\tAfter\n");
-        std::wstring expectedLabel = L"Before After";
-        MEASUREITEMSTRUCT actual{}, expected{};
-        actual.itemData = (ULONG_PTR)&outlineRows[0].title;
-        expected.itemData = (ULONG_PTR)&expectedLabel;
-        measureMenu(actual);
-        measureMenu(expected);
-        require(actual.itemWidth == expected.itemWidth && actual.itemHeight == expected.itemHeight,
-                "060 native outline sizing does not allocate a shortcut badge for heading tabs");
-    }
-    theme(false, 96);
-    {
-        struct KeyboardState {
-            BYTE saved[256]{};
-            KeyboardState() { GetKeyboardState(saved); }
-            ~KeyboardState() { SetKeyboardState(saved); }
-        } keyboard;
-        BYTE keys[256]{};
-        keys[VK_SHIFT] = 0x80;
-        SetKeyboardState(keys);
-        SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"");
-        SetFocus(input);
-        const std::wstring sample = L"# test\n\n```json\n{\n\t\"sip\": \"sop\",\n\t\"hip: \"hop\"\n}\n```\n\nsdfdf\n";
-        for (auto character : sample) {
-            if (character == L'\n')
-                SendMessageW(input, WM_KEYDOWN, VK_RETURN, 1);
-            SendMessageW(input, WM_CHAR, character == L'\n' ? L'\r' : character, 1);
-        }
-        captureText();
-        require(cachedText == sample, "Shift+Enter inserts Markdown source newlines");
-        auto typed = parse(cachedText);
-        require(typed.blocks.size() == 3 && typed.blocks[1].kind == Kind::Code,
-                "Shift+Enter JSON fence parses as a code block rather than inline code");
-        auto count = SendMessageW(input, EM_GETLINECOUNT, 0, 0);
-        require(count == 11, "Shift+Enter keeps source line numbers aligned");
-        SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"- item");
-        CHARRANGE selection{6, 6};
-        SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&selection);
-        SendMessageW(input, WM_KEYDOWN, VK_RETURN, 1);
-        SendMessageW(input, WM_CHAR, L'\r', 1);
-        captureText();
-        require(cachedText == L"- item\n", "Shift+Enter does not continue list markers");
-        SendMessageW(input, EM_UNDO, 0, 0);
-        captureText();
-        require(cachedText == L"- item", "Shift+Enter newline supports undo");
-        selection = {2, 6};
-        SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&selection);
-        SendMessageW(input, WM_KEYDOWN, VK_RETURN, 1);
-        SendMessageW(input, WM_CHAR, L'\r', 1);
-        captureText();
-        require(cachedText == L"- \n", "Shift+Enter replaces the selection with a source newline");
-    }
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"    alpha");
-    SetFocus(input);
-    CHARRANGE outdentCaret{6, 6};
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&outdentCaret);
-    require(tab(true), "043 native Shift+Tab handles an unselected line");
-    SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&outdentCaret);
-    require(outdentCaret.cpMin == 2 && outdentCaret.cpMax == 2,
-            "043 Shift+Tab preserves a collapsed caret rather than selecting the line");
-    SendMessageW(input, EM_REPLACESEL, TRUE, (LPARAM)L"X");
-    captureText();
-    require(cachedText == L"alXpha", "043 typing after outdent retains the rest of the line");
-    for (auto line : {L"alpha", L"    alpha", L"\talpha"}) {
-        SendMessageW(input, WM_SETTEXT, 0, (LPARAM)line);
-        outdentCaret = {0, 0};
-        SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&outdentCaret);
-        require(tab(true), "043 Shift+Tab handles a caret before indentation");
-        SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&outdentCaret);
-        require(outdentCaret.cpMin == 0 && outdentCaret.cpMax == 0,
-                "043 outdent clamps the caret without creating a selection");
-    }
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"- item");
-    captureText();
-    CHARRANGE end{6, 6};
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&end);
-    require(smartEnter(), "native smart list Enter");
-    captureText();
-    require(cachedText == L"- item\n- ", "native list marker continuation");
-    SendMessageW(input, EM_UNDO, 0, 0);
-    captureText();
-    require(cachedText == L"- item", "smart Enter is one undo step");
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"- ");
-    end = {2, 2};
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&end);
-    require(smartEnter(), "045 empty list item Enter is handled");
-    captureText();
-    require(cachedText.empty(), "045 Enter on an empty list item exits the list");
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"- \nFollowing");
-    end = {2, 2};
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&end);
-    require(smartEnter(), "045 empty list item before another paragraph is handled");
-    captureText();
-    require(cachedText == L"\nFollowing", "045 exiting a list preserves the following paragraph");
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"> - ");
-    end = {4, 4};
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&end);
-    require(smartEnter(), "045 empty quoted list item is handled");
-    captureText();
-    require(cachedText == L"> ", "045 exiting a quoted list retains the quote");
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"* * *");
-    end = {5, 5};
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&end);
-    require(!smartEnter(), "044 thematic break Enter stays native");
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"> * * *");
-    end = {7, 7};
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&end);
-    require(smartEnter(), "044 quoted thematic break continues its quote");
-    captureText();
-    require(cachedText == L"> * * *\n> ", "044 thematic break does not create a list marker");
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"```\n- literal");
-    captureText();
-    end = {13, 13};
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&end);
-    require(!smartEnter(), "smart Enter does not change fenced code");
-    for (auto source : {L"> ```\n> - literal", L"- ```\n  - literal", L"```text\n- ```\n- literal",
-                        L"-\t```\n\t- literal"}) {
-        SendMessageW(input, WM_SETTEXT, 0, (LPARAM)source);
-        captureText();
-        CHARRANGE at{(LONG)cachedText.size(), (LONG)cachedText.size()};
-        SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&at);
-        require(!smartEnter(), "container-aware code continuation safety");
-    }
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"a A aa");
-    captureText();
-    wcscpy_s(findBuffer.data(), findBuffer.size(), L"a");
-    wcscpy_s(replaceBuffer.data(), replaceBuffer.size(), L"aa");
-    findAction(FR_REPLACEALL | FR_WHOLEWORD | FR_DOWN);
-    deadline = GetTickCount64() + 10000;
-    while (auxiliary && GetTickCount64() < deadline) {
-        toolsPoll();
-        Sleep(1);
-    }
-    captureText();
-    require(cachedText == L"aa aa aa", "native asynchronous Replace All");
-    SendMessageW(input, EM_UNDO, 0, 0);
-    captureText();
-    require(cachedText == L"a A aa", "Replace All is one undo step");
-    auto longLine = L"```cpp\n" + std::wstring(40000, L'x') + L" const value = 42;\n```";
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)longLine.c_str());
-    captureText();
-    check();
-    deadline = GetTickCount64() + 10000;
-    while (checkedRevision != revision && GetTickCount64() < deadline) {
-        poll();
-        Sleep(1);
-    }
-    auto keyword = longLine.find(L"const");
-    CHARRANGE keywordRange{(LONG)keyword, (LONG)(keyword + 5)};
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&keywordRange);
-    SendMessageW(input, EM_SCROLLCARET, 0, 0);
-    POINTL keywordPoint{};
-    SendMessageW(input, (WM_USER + 38), (WPARAM)&keywordPoint, (LPARAM)keyword);
-    POINT view{};
-    SendMessageW(input, EM_GETSCROLLPOS, 0, (LPARAM)&view);
-    view.x += std::max(0L, keywordPoint.x - 100);
-    SendMessageW(input, EM_SETSCROLLPOS, 0, (LPARAM)&view);
-
-    highlight();
-    CHARFORMAT2W highlighted{sizeof(highlighted)};
-    SendMessageW(input, EM_GETCHARFORMAT, SCF_SELECTION, (LPARAM)&highlighted);
-
-    require(highlighted.crTextColor == RGB(39, 95, 199),
-            "highlighting follows horizontal scrolling beyond 32K columns");
-    auto imageJob = std::make_shared<Auxiliary>();
-    imageJob->kind = Auxiliary::Image;
-    imageJob->done = true;
-    auxiliary = imageJob;
-    saving = true;
-    toolsPoll();
-    require(auxiliary == imageJob, "image completion waits for active save");
-    saving = false;
-    auxiliary.reset();
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"abc");
-    captureText();
-    CHARRANGE overtypeAt{1, 1};
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&overtypeAt);
-    SendMessageW(input, WM_KEYDOWN, VK_INSERT, 0);
-    SendMessageW(input, WM_CHAR, L'X', 1);
-    captureText();
-    require(cachedText == L"aXc" && cachedText == editText(windowText(input)),
-            "native overtype cannot corrupt cached source");
-    wchar_t tempFolder[32768]{}, tempFile[32768]{};
-    GetTempPathW(32768, tempFolder);
-    require(GetTempFileNameW(tempFolder, L"vmd", 0, tempFile) != 0, "overtype test fixture");
-    auto beforeOverwrite = readBaseline(tempFile);
-    auto written = saveDraft(tempFile, cachedText, beforeOverwrite, beforeOverwrite);
-    DeleteFileW(tempFile);
-    require(written.status == SaveResult::Saved && written.baseline.bytes == "aXc",
-            "overtype saves exact native text");
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"abcdef");
-    captureText();
-    SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&overtypeAt);
-    SendMessageW(input, WM_CHAR, 9, 1);
-    captureText();
-    require(cachedText == L"a\tcdef" && cachedText == editText(windowText(input)),
-            "native overtype tab cannot corrupt cached source");
-    require(GetTempFileNameW(tempFolder, L"vmd", 0, tempFile) != 0, "overtype tab fixture");
-    beforeOverwrite = readBaseline(tempFile);
-    written = saveDraft(tempFile, cachedText, beforeOverwrite, beforeOverwrite);
-    DeleteFileW(tempFile);
-    require(written.status == SaveResult::Saved && written.baseline.bytes == "a\tcdef",
-            "overtype tab saves exact native text");
-    SendMessageW(input, WM_KEYDOWN, VK_INSERT, 0);
-    SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"α😀\nOne\nTwo\n");
-    captureText();
-    uint32_t random = 17;
-    for (unsigned round = 0; round < 20; ++round) {
-        for (unsigned step = 0; step < 20; ++step) {
-            auto actual = editText(windowText(input));
-            random = random * 1664525 + 1013904223;
-            size_t start = random % (actual.size() + 1);
-            random = random * 1664525 + 1013904223;
-            size_t editEnd = std::min(actual.size(), start + random % 4);
-            CHARRANGE selection{(LONG)start, (LONG)editEnd};
-            SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&selection);
-            const wchar_t *parts[] = {L"å😀\n", L"x", L"", L"\r\n"};
-            if (step % 4 == 0)
-                SendMessageW(input, EM_REPLACESEL, TRUE, (LPARAM)parts[(round + step) % 4]);
-            else if (step % 4 == 1)
-                SendMessageW(input, WM_CHAR, L'å', 1);
-            else if (step % 4 == 2) {
-                SendMessageW(input, WM_CHAR, 0xd83d, 1);
-                SendMessageW(input, WM_CHAR, 0xde00, 1);
-            } else {
-                SendMessageW(input, WM_CHAR, 13, 1);
-                SendMessageW(input, WM_CHAR, 8, 1);
-            }
-            if (step == 19 && round % 3 == 0)
-                SendMessageW(input, EM_UNDO, 0, 0);
-        }
-        captureText();
-        require(
-            cachedText == editText(windowText(input)),
-            "incremental captures match native text after mixed Unicode, newline, deletion and undo edits");
-    }
-    {
-        struct KeyboardRestore {
-            BYTE state[256]{};
-            KeyboardRestore() {
-                GetKeyboardState(state);
-            }
-            ~KeyboardRestore() {
-                SetKeyboardState(state);
-            }
-        } keyboard;
-        BYTE keys[256]{};
-        keys[VK_CONTROL] = keys[VK_LCONTROL] = keys[VK_SHIFT] = keys[VK_LSHIFT] = 0x80;
-        SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"heading");
-        SetKeyboardState(keys);
-        SendMessageW(input, WM_KEYDOWN, '3', 0);
-        SendMessageW(input, WM_CHAR, L'#', 0);
-        captureText();
-        require(cachedText == L"### heading", "heading shortcut consumes its translated character");
-        keys[VK_MENU] = keys[VK_RMENU] = 0x80;
-        SetKeyboardState(keys);
-        require(!key('E') && !key('2'), "AltGr combinations remain available for typing");
-    }
-    {
-        SendMessageW(input, WM_SETTEXT, 0, (LPARAM)L"Find find\nOther Find");
-        captureText();
-        auto originalText = cachedText;
-        SendMessageW(input, EM_EMPTYUNDOBUFFER, 0, 0);
-        CHARRANGE selected{0, 0}; SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&selected);
-        SendMessageW(input, WM_CHAR, L'X', 1);
-        captureText();
-        auto before = cachedText;
-        auto oldRevision = revision;
-        auto dirty = SendMessageW(input, EM_GETMODIFY, 0, 0);
-        auto canUndo = SendMessageW(input, EM_CANUNDO, 0, 0);
-        std::atomic_bool cancel = false;
-        auto hits = std::make_shared<MatchIndex>(indexMatches(before, L"find", cancel));
-        SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&selected);
-        POINT oldScroll{}; SendMessageW(input, EM_GETSCROLLPOS, 0, (LPARAM)&oldScroll);
-        setFindResults(hits, hits->offsets.front());
-        presentFind();
-        CHARRANGE after{}; SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&after);
-        POINT newScroll{}; SendMessageW(input, EM_GETSCROLLPOS, 0, (LPARAM)&newScroll);
-        require(selected.cpMin == after.cpMin && selected.cpMax == after.cpMax && oldScroll.x == newScroll.x && oldScroll.y == newScroll.y,
-                "Find background formatting preserves editor selection and scroll");
-        require(revision == oldRevision && SendMessageW(input, EM_GETMODIFY, 0, 0) == dirty &&
-                SendMessageW(input, EM_CANUNDO, 0, 0) == canUndo, "Find formatting preserves revision modified flag and undo availability");
-        setFindResults(nullptr, UINT32_MAX);
-        SendMessageW(input, EM_UNDO, 0, 0); captureText();
-        require(cachedText == originalText, "undo after Find removes the typed character rather than formatting");
-        SendMessageW(input, EM_REDO, 0, 0); captureText();
-        require(cachedText == before, "redo after Find restores the typed character");
-        setFindResults(hits, hits->offsets.front());
-        SendMessageW(input, WM_CHAR, L'Y', 1);
-        require(!searchResults && activeSearch == UINT32_MAX, "editing immediately invalidates Find highlights");
-    }
-    for (size_t size : {1024u * 1024u, 10u * 1024u * 1024u}) {
-        std::wstring large;
-        while (large.size() < size)
-            large += L"A short Markdown line for native editing.\n";
-        updating = true;
-        SETTEXTEX set{ST_DEFAULT, 1200};
-        SendMessageW(input, EM_SETTEXTEX, (WPARAM)&set, (LPARAM)large.c_str());
-        updating = false;
-        textCurrent = false;
-        fullCapture = true;
-        captureText();
-        baselineText = cachedText;
-        if (size == 1024u * 1024u) {
-            ++revision;
-            checkedRevision = UINT64_MAX;
-            POINT before{0, 300};
-            SendMessageW(input, EM_SETSCROLLPOS, 0, (LPARAM)&before);
-            SendMessageW(input, EM_GETSCROLLPOS, 0, (LPARAM)&before);
-            check(true);
-            deadline = GetTickCount64() + 10000;
-            while (!preview && GetTickCount64() < deadline) {
-                poll();
-                Sleep(1);
-            }
-            require(preview, "large draft preview completes");
-            position(78);
-            togglePreview();
-            position(78);
-            POINT after{};
-            SendMessageW(input, EM_GETSCROLLPOS, 0, (LPARAM)&after);
-            require(after.y == before.y, "source scroll survives preview resizing");
-        }
-        CHARRANGE at{0, 0};
-        SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&at);
-        auto began = std::chrono::steady_clock::now();
-        SendMessageW(input, WM_CHAR, L'X', 1);
-        double milliseconds =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
-        require(!textCurrent, "typing defers full draft capture");
-        require(!fullCapture, "ordinary typing keeps a bounded capture range");
-        require(milliseconds < 500, "large draft typing responsiveness");
-        auto capturedAt = std::chrono::steady_clock::now();
-        captureText();
-        double captureMs =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - capturedAt).count();
-        require(cachedText.starts_with(L"XA short"), "large draft typed character");
-        std::cout << "editor_typing_" << size << "_units_ms=" << milliseconds << '\n';
-        std::cout << "editor_capture_" << size << "_units_ms=" << captureMs << '\n';
-    }
-    // A completion from a previous revision cannot replace current diagnostics or preview.
-    if (job)
-        job->cancel.store(true);
-    auto stale = std::make_shared<Job>();
-    stale->revision = revision - 1;
-    stale->done = true;
-    job = stale;
-    checkDue = false;
-    previewPending = false;
-    auto previous = rendered;
-    poll();
-    require(rendered == previous, "stale validation rejected");
-}
+#include "../tests/editor-window.inl"
 #endif
 } // namespace vm

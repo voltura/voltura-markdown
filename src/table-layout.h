@@ -4,6 +4,34 @@
 #include <numeric>
 
 namespace vm {
+// Reserve space for short labels first. Spend remaining space on longer
+// columns, allowing horizontal scrolling only when the minimums no longer fit.
+inline std::vector<float> markdownColumnOffsets(const Document &doc, const Block &row, float available,
+                                                float zoom) {
+    auto next = std::upper_bound(doc.markdownGrids.begin(), doc.markdownGrids.end(), row.start,
+                                 [](uint32_t pos, const MarkdownGrid &grid) { return pos < grid.start; });
+    if (next == doc.markdownGrids.begin() || std::prev(next)->widths.size() != row.cells.size())
+        return {};
+    auto &columns = std::prev(next)->widths;
+    float minimum = 0, preferred = 0;
+    for (auto &column : columns) {
+        minimum += column.minimum;
+        preferred += column.preferred;
+    }
+    float space = std::max(minimum, available / zoom);
+    float ratio = preferred > minimum ? std::min(1.f, (space - minimum) / (preferred - minimum)) : 0;
+    float extra = std::max(0.f, space - preferred);
+    std::vector<float> offsets(columns.size() + 1);
+    for (size_t i = 0; i < columns.size(); ++i) {
+        auto &column = columns[i];
+        float width = column.minimum + (column.preferred - column.minimum) * ratio;
+        width += extra * (.4f / columns.size() + .6f * column.preferred / preferred);
+        offsets[i + 1] = offsets[i] + width * zoom;
+    }
+    offsets.back() = space * zoom;
+    return offsets;
+}
+
 // Native width hints fit the viewport when possible, preserving minimum cell
 // space. Freezing constrained tracks avoids shrinking a narrow column below its
 // padding/content minimum when another column has a very large width hint.

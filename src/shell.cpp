@@ -1,4 +1,5 @@
 #include "shell.h"
+#include "vmd-version.h"
 #include <algorithm>
 #include <filesystem>
 #include <shellapi.h>
@@ -18,6 +19,15 @@ bool copyText(HWND owner, std::wstring_view text) {
     }
     memcpy(destination, text.data(), text.size() * sizeof(wchar_t));
     destination[text.size()] = 0;
+#ifdef VMD_TESTING
+    if (clipboardProbe) {
+        if (!clipboardProbe->unavailable)
+            clipboardProbe->content.assign(destination);
+        GlobalUnlock(memory);
+        GlobalFree(memory);
+        return !clipboardProbe->unavailable;
+    }
+#endif
     GlobalUnlock(memory);
     if (!OpenClipboard(owner)) {
         GlobalFree(memory);
@@ -138,6 +148,9 @@ Preferences readPreferences() {
     p.theme = std::clamp(p.theme, -1, 1);
     p.zoom = std::clamp(GetPrivateProfileIntW(L"reader", L"zoom", 100, path.c_str()) / 100.f, .5f, 3.f);
     p.startFullscreen = GetPrivateProfileIntW(L"reader", L"startFullscreen", 1, path.c_str()) != 0;
+    auto code = GetPrivateProfileIntW(L"reader", L"codeDisplay", 0, path.c_str());
+    p.wrapCode = (code & 1) != 0;
+    p.numberCode = (code & 2) != 0;
     p.automaticUpdates = GetPrivateProfileIntW(L"reader", L"automaticUpdates", 0, path.c_str()) != 0;
     p.placed = GetPrivateProfileStructW(L"reader", L"placement", &p.placement, sizeof(p.placement),
                                         path.c_str()) != 0;
@@ -155,6 +168,9 @@ void savePreferences(const Preferences &p) {
     WritePrivateProfileStringW(L"reader", L"zoom", std::to_wstring((int)(p.zoom * 100 + .5f)).c_str(),
                                path.c_str());
     WritePrivateProfileStringW(L"reader", L"startFullscreen", p.startFullscreen ? L"1" : L"0", path.c_str());
+    WritePrivateProfileStringW(L"reader", L"codeDisplay",
+                               std::to_wstring(int(p.wrapCode) + 2 * int(p.numberCode)).c_str(),
+                               path.c_str());
     if (p.placed)
         WritePrivateProfileStructW(L"reader", L"placement", (void *)&p.placement, sizeof(p.placement),
                                    path.c_str());
@@ -359,7 +375,7 @@ bool openLink(const std::wstring &link, const std::wstring &base) {
 }
 std::wstring licenses() {
     std::wstring text =
-        L"# Voltura Markdown\n\n**Version 1.3.9**\n\n"
+        L"# Voltura Markdown\n\n**Version " VMD_VERSION_WIDE L"**\n\n"
         L"A fast Markdown reader with optional source editing for Windows.\n\n"
         L"## Created by\n\n- **Developer:** Joakim Skoglund\n"
         L"- **Company:** Voltura AB\n- **Website:** [markdown.voltura.se](https://markdown.voltura.se/)\n\n"

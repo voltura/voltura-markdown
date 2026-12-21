@@ -5,6 +5,7 @@ from ctypes import wintypes as w
 import json
 import os
 import pathlib
+import re
 import struct
 import sys
 
@@ -41,6 +42,8 @@ test_markers = (
     "new_draft_finish_resets_reader_selection",
     "editor_typing_",
     "editor_capture_",
+    "editor_cached_save_",
+    "oversize helper cannot truncate the selection",
     "first_content_ms",
     "failure_injection",
     "brush_creation_failure",
@@ -87,14 +90,28 @@ version.VerQueryValueW.argtypes = [c.c_void_p, w.LPCWSTR, c.POINTER(c.c_void_p),
 size = version.GetFileVersionInfoSizeW(str(exe), None)
 buffer = c.create_string_buffer(size)
 assert version.GetFileVersionInfoW(str(exe), 0, size, buffer)
+match = re.search(
+    r"project\(VolturaMarkdown VERSION (\d+\.\d+\.\d+)", (root / "CMakeLists.txt").read_text(encoding="utf-8")
+)
+assert match, "Project version missing"
+project_version = match[1]
+major, minor, patch = (int(value) for value in project_version.split("."))
+pointer = c.c_void_p()
+length = w.UINT()
+assert version.VerQueryValueW(buffer, "\\", c.byref(pointer), c.byref(length)) and length.value >= 24
+signature, _, file_ms, file_ls, product_ms, product_ls = struct.unpack("<6I", c.string_at(pointer, 24))
+assert signature == 0xFEEF04BD and (file_ms, file_ls) == (product_ms, product_ls) == (
+    major << 16 | minor,
+    patch << 16,
+), "Fixed file and product versions must match the project version"
 expected = {
     "Author": "Joakim Skoglund",
     "CompanyName": "Voltura AB",
     "ProductName": "Voltura Markdown",
     "FileDescription": "Voltura Markdown",
     "OriginalFilename": "vmd.exe",
-    "FileVersion": "1.3.9",
-    "ProductVersion": "1.3.9",
+    "FileVersion": project_version,
+    "ProductVersion": project_version,
 }
 for key, value in expected.items():
     pointer = c.c_void_p()
@@ -135,6 +152,8 @@ license_resources = {
     2: root / "third_party/md4c/LICENSE.md",
     3: root / "third_party/nanosvg/LICENSE.txt",
     4: root / "LICENSE",
+    5: root / "third_party/lexbor/LICENSE",
+    6: root / "third_party/lexbor/NOTICE",
 }
 for identifier, path in license_resources.items():
     resource = kernel.FindResourceW(module, c.c_void_p(identifier), c.c_void_p(10))
@@ -153,7 +172,7 @@ print(
             "metadata": expected,
             "system_imports": imports,
             "icon_sizes": sizes,
-            "embedded_licenses": ["MD4C", "NanoSVG", "Voltura Markdown (MIT)"],
+            "embedded_licenses": ["MD4C", "NanoSVG", "Voltura Markdown (MIT)", "Lexbor (license and notice)"],
         },
         indent=2,
     )

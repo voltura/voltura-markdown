@@ -1,11 +1,12 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 #include <windows.h>
 
@@ -25,9 +26,11 @@ enum Style : unsigned {
 struct Run {
     uint32_t start = 0, length = 0;
     unsigned style = 0;
-    std::wstring link;
+    // Refers to Document::strings. The document owns its blocks and link text.
+    std::wstring_view link;
 };
 struct Block;
+using Blocks = std::vector<Block>;
 struct Cell {
     uint32_t start = 0, length = 0;
     int align = 0;
@@ -37,7 +40,60 @@ struct Cell {
     bool header = false;
     uint16_t colSpan = 1, rowSpan = 1;
     uint32_t row = 0, column = 0, rows = 1;
-    std::shared_ptr<std::deque<Block>> content;
+    std::shared_ptr<Blocks> content;
+};
+// Only table rows allocate cell storage. Empty iteration never allocates.
+class CellList {
+    std::unique_ptr<std::vector<Cell>> values;
+    std::span<Cell> view() {
+        return values ? std::span<Cell>(*values) : std::span<Cell>{};
+    }
+    std::span<const Cell> view() const {
+        return values ? std::span<const Cell>(*values) : std::span<const Cell>{};
+    }
+
+  public:
+    auto begin() {
+        return view().begin();
+    }
+    auto end() {
+        return view().end();
+    }
+    auto begin() const {
+        return view().begin();
+    }
+    auto end() const {
+        return view().end();
+    }
+    bool empty() const {
+        return !values || values->empty();
+    }
+    size_t size() const {
+        return values ? values->size() : 0;
+    }
+    Cell &operator[](size_t i) {
+        return (*values)[i];
+    }
+    const Cell &operator[](size_t i) const {
+        return (*values)[i];
+    }
+    Cell &front() {
+        return values->front();
+    }
+    const Cell &front() const {
+        return values->front();
+    }
+    Cell &back() {
+        return values->back();
+    }
+    const Cell &back() const {
+        return values->back();
+    }
+    void push_back(Cell cell) {
+        if (!values)
+            values = std::make_unique<std::vector<Cell>>();
+        values->push_back(std::move(cell));
+    }
 };
 enum class TableSection : uint8_t { Body, Head, Foot };
 struct TableRowGroup {
@@ -47,6 +103,14 @@ struct TableRowGroup {
 };
 struct TableColumn {
     float pixels = 0, percent = 0, minimum = 0;
+};
+struct MarkdownGrid {
+    struct Width {
+        float minimum = 52, preferred = 60;
+    };
+    uint32_t start = 0;
+    unsigned samples = 0;
+    std::vector<Width> widths;
 };
 struct TableModel {
     uint32_t rows = 0, columns = 0;
@@ -58,42 +122,68 @@ struct TableModel {
     std::shared_ptr<std::vector<TableColumn>> tracks;
     std::shared_ptr<std::vector<TableColumn>> declaredColumns;
     std::vector<TableRowGroup> groups;
-    std::shared_ptr<std::deque<Block>> captions;
+    std::shared_ptr<Blocks> captions;
 };
 struct ImageReference {
     std::wstring url;
     uint32_t width = 0, height = 0;
     std::wstring lightUrl, darkUrl;
     uint64_t inlineGroup = 0;
-    std::unique_ptr<std::deque<Block>> inlineImages;
+    std::unique_ptr<Blocks> inlineImages;
+    // Small explicitly sized icons share a text layout with the surrounding prose.
+    std::unique_ptr<Blocks> icons;
     const std::wstring &source(bool dark) const {
         const auto &selected = dark ? darkUrl : lightUrl;
         return selected.empty() ? url : selected;
     }
 };
+enum class Alert : uint8_t { None, Note, Tip, Important, Warning, Caution };
+struct TaskAnchor {
+    uint32_t rendered, source;
+};
 struct Block {
     Kind kind = Kind::Paragraph;
-    uint8_t level = 0, align = 0;
+    uint8_t level : 4 = 0;
+    Alert alert : 4 = Alert::None;
+    uint8_t align = 0;
     bool continuation : 1 = false;
     bool header : 1 = false;
     bool markdownTable : 1 = false;
+    bool listItem : 1 = false;
+    bool ordered : 1 = false;
+    bool firstItem : 1 = false;
+    bool task : 1 = false;
+    bool alertTitle : 1 = false;
     uint32_t start = 0, length = 0;
-    unsigned indent = 0, quote = 0;
+    uint16_t indent = 0, quote = 0;
+    int32_t ordinal = 0;
     // Shared identity for bounded pieces of one fenced/indented code block.
     uint32_t codeStart = 0;
     std::vector<Run> runs;
-    std::vector<Cell> cells;
+    CellList cells;
     std::unique_ptr<TableModel> table;
     // Most blocks have no metadata; keep their hot record compact.
     std::unique_ptr<ImageReference> image;
-    std::unique_ptr<std::wstring> language, anchor;
+    const std::wstring *language = nullptr;
+    std::unique_ptr<std::wstring> anchor;
 };
 struct Document {
     std::wstring text;
-    std::wstring source;
-    std::deque<Block> blocks;
+    // Search and statistics workers retain a specific immutable revision. The
+    // UI thread can adopt the exact on-disk line endings after a successful
+    // save without invalidating those snapshots or rebuilding the layout.
+    std::shared_ptr<const std::wstring> sourceBuffer;
+    const std::wstring &source() const {
+        static const std::wstring empty;
+        return sourceBuffer ? *sourceBuffer : empty;
+    }
+    // Node addresses survive both rehashing and moving the document.
+    std::unordered_set<std::wstring> strings;
+    Blocks blocks;
     // Optional UTF-16 source anchors, collected only for editable previews.
     std::vector<uint32_t> sourceStarts;
+    std::vector<TaskAnchor> tasks;
+    std::vector<MarkdownGrid> markdownGrids;
     uint32_t sourceMapLength = 0;
     std::filesystem::path path;
     std::wstring encoding;
@@ -103,7 +193,7 @@ struct Document {
 #endif
 };
 // Visit semantic blocks, including table children. Return false to stop early.
-template <class Visitor> bool visitBlocks(const std::deque<Block> &blocks, const Visitor &visit) {
+template <class Visitor> bool visitBlocks(const Blocks &blocks, const Visitor &visit) {
     for (const auto &block : blocks) {
         if (!visit(block))
             return false;
@@ -118,11 +208,15 @@ template <class Visitor> bool visitBlocks(const std::deque<Block> &blocks, const
 std::wstring fromUtf8(std::string_view s);
 std::string toUtf8(std::wstring_view s);
 std::wstring decode(std::string_view bytes, std::wstring *encoding = nullptr);
+struct ParseListener;
 Document parse(std::wstring source, const std::atomic_bool *cancel = nullptr, unsigned flags = 0xffffffff,
-               bool sourceMap = false);
-Document loadSource(const std::filesystem::path &path, const std::atomic_bool *cancel = nullptr);
-Document load(const std::filesystem::path &path, const std::atomic_bool *cancel = nullptr);
-size_t blockAtPosition(const std::deque<Block> &blocks, uint32_t position);
-std::deque<Block> sourceBlocks(std::wstring_view source);
+               bool sourceMap = false, ParseListener *listener = nullptr);
+struct FileStamp;
+Document loadSource(const std::filesystem::path &path, const std::atomic_bool *cancel = nullptr,
+                    FileStamp *stamp = nullptr);
+Document load(const std::filesystem::path &path, const std::atomic_bool *cancel = nullptr,
+              FileStamp *stamp = nullptr);
+size_t blockAtPosition(const Blocks &blocks, uint32_t position);
+Blocks sourceBlocks(std::wstring_view source);
 std::wstring entity(std::wstring_view text, const std::atomic_bool *cancel = nullptr);
 } // namespace vm

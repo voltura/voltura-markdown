@@ -1,13 +1,18 @@
 #include "images.h"
+#include "background.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <shlwapi.h>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <wincodec.h>
 #include <winhttp.h>
 #include <wrl/client.h>
@@ -133,7 +138,10 @@ std::vector<unsigned char> readImage(const std::wstring &path, const std::atomic
         }
         throw std::runtime_error("Too many image redirects");
     }
-    std::ifstream f(std::filesystem::path(path), std::ios::binary | std::ios::ate);
+    // Checking a mapped drive can block. Do it here, on the loading worker.
+    auto file = std::filesystem::path(path);
+    require(GetDriveTypeW(file.root_path().c_str()) != DRIVE_REMOTE);
+    std::ifstream f(file, std::ios::binary | std::ios::ate);
     require((bool)f);
     auto size = f.tellg();
     require(size > 0 && (uint64_t)size <= limit);
@@ -247,34 +255,99 @@ Image decodeImage(std::vector<unsigned char> bytes, float rasterScale = 1,
     return out;
 }
 } // namespace
+// The reader and explicit export use exactly the same URL and local-path
+// rules. This part is lexical and does not probe a drive or open a file.
+static std::wstring imageKey(const std::wstring &url, const std::wstring &base) {
+    auto key = imageUrl(url);
+    if (isHttps(key))
+        return key;
+    if (key.empty() || url.find(L"://") != url.npos || url.starts_with(L"data:"))
+        return {};
+    std::wstring decoded(key.size() + 1, L'\0');
+    DWORD count = (DWORD)decoded.size();
+    if (FAILED(UrlUnescapeW(key.data(), decoded.data(), &count, URL_UNESCAPE_AS_UTF8)))
+        return {};
+    decoded.resize(count);
+    if (decoded.find(L'\0') != decoded.npos || decoded.empty())
+        return {};
+    std::filesystem::path path(decoded);
+    if (path.is_relative())
+        path = std::filesystem::path(base).parent_path() / path;
+    std::error_code error;
+    path = std::filesystem::absolute(path, error).lexically_normal();
+    auto root = path.root_name().wstring();
+    if (error || root.size() != 2 || root[1] != L':')
+        return {};
+    return path.wstring();
+}
 Image imageForExport(const std::wstring &url, const std::wstring &base, const std::atomic_bool &cancel) {
-    std::wstring key = imageUrl(url);
-    if (!isHttps(key)) {
-        require(url.find(L"://") == url.npos && !url.starts_with(L"data:"));
-        std::wstring decoded(key.size() + 1, L'\0');
-        DWORD count = (DWORD)decoded.size();
-        require(SUCCEEDED(UrlUnescapeW(key.data(), decoded.data(), &count, URL_UNESCAPE_AS_UTF8)));
-        decoded.resize(count);
-        std::filesystem::path path(decoded);
-        if (path.is_relative())
-            path = std::filesystem::path(base).parent_path() / path;
-        path = std::filesystem::absolute(path).lexically_normal();
-        auto root = path.root_name().wstring();
-        require(root.size() == 2 && root[1] == L':' &&
-                GetDriveTypeW(path.root_path().c_str()) != DRIVE_REMOTE);
-        key = path.wstring();
-    }
+    auto key = imageKey(url, base);
+    require(!key.empty());
     Http session;
     auto bytes = readImage(key, cancel, session);
     require(!cancel.load());
     return decodeImage(std::move(bytes));
 }
-Images::Images(HWND h) : window(h) {}
+// Shared state has no App pointer. The destructor revokes the window under
+// the same lock used to publish results, even if WinHTTP is still blocked.
+// Idle documents retain no threads. Sessions survive between batches.
+struct Images::State : std::enable_shared_from_this<Images::State> {
+    HWND window;
+    std::mutex mutex;
+    bool stopping = false;
+    struct Job {
+        std::wstring key;
+        std::shared_ptr<Image> pending;
+        std::shared_ptr<std::atomic_bool> cancel;
+        std::shared_ptr<const std::vector<unsigned char>> svgSource;
+        float rasterScale = 1;
+        // A raster job must not evict the base that future layouts look up by URL.
+        std::shared_ptr<Image> base;
+    };
+    std::shared_ptr<std::atomic_bool> generationCancel = std::make_shared<std::atomic_bool>(false);
+    std::deque<Job> jobs;
+    std::unordered_map<std::wstring, std::shared_ptr<Image>> cache;
+    std::array<Http, 6> sessions;
+    std::array<bool, 6> active{};
+#ifdef VMD_TESTING
+    std::function<Image(const std::wstring &, const std::atomic_bool &)> testLoader;
+#endif
+    explicit State(HWND h) : window(h) {}
+    void cancelPending(bool clearCache);
+    void run(size_t slot);
+    std::shared_ptr<Image> get(const std::wstring &url, const std::wstring &base);
+    std::shared_ptr<Image> raster(const std::shared_ptr<Image> &image, float pixelWidth, float pixelHeight,
+                                  bool *pending);
+    // Called with mutex held. Each callback drains its queue before retiring.
+    bool enqueue(Job job, size_t concurrency) {
+        jobs.push_back(std::move(job));
+        for (size_t i = 0; i < concurrency; ++i) {
+            if (active[i])
+                continue;
+            active[i] = true;
+            if (submitWork<true>([self = shared_from_this(), i] { self->run(i); }))
+                return true;
+            active[i] = false;
+            if (std::any_of(active.begin(), active.end(), [](bool busy) { return busy; }))
+                return true;
+            jobs.back().pending->failed = true;
+            jobs.pop_back();
+            return false;
+        }
+        return true;
+    }
+};
+Images::Images(HWND h) : state(std::make_shared<State>(h)) {}
 #ifdef VMD_TESTING
 Images::Images(HWND h, std::function<Image(const std::wstring &, const std::atomic_bool &)> loader)
-    : window(h), testLoader(std::move(loader)) {}
+    : Images(h) {
+    state->testLoader = std::move(loader);
+}
 #endif
 void Images::cancelPending(bool clearCache) {
+    state->cancelPending(clearCache);
+}
+void Images::State::cancelPending(bool clearCache) {
     auto next = std::make_shared<std::atomic_bool>(false);
     std::lock_guard lock(mutex);
     generationCancel->store(true);
@@ -288,26 +361,23 @@ void Images::cancelPending(bool clearCache) {
     }
 }
 Images::~Images() {
-    {
-        std::lock_guard lock(mutex);
-        stopping = true;
-        generationCancel->store(true);
-        jobs.clear();
-    }
-    cv.notify_all();
-    for (auto &t : workers)
-        t.join();
+    std::lock_guard lock(state->mutex);
+    state->window = nullptr;
+    state->stopping = true;
+    state->generationCancel->store(true);
+    state->jobs.clear();
 }
-void Images::run() {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    Http session;
+void Images::State::run(size_t slot) {
+    auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    auto &session = sessions[slot];
     for (;;) {
         Job job;
         {
-            std::unique_lock lock(mutex);
-            cv.wait(lock, [&] { return stopping || !jobs.empty(); });
-            if (stopping)
+            std::lock_guard lock(mutex);
+            if (stopping || jobs.empty()) {
+                active[slot] = false;
                 break;
+            }
             job = std::move(jobs.front());
             jobs.pop_front();
         }
@@ -329,7 +399,7 @@ void Images::run() {
         }
         {
             std::lock_guard lock(mutex);
-            if (stopping.load())
+            if (stopping)
                 break;
             auto pending = cache.find(job.key);
             if (job.cancel->load() || pending == cache.end() || pending->second != job.pending)
@@ -348,37 +418,24 @@ void Images::run() {
             // Pending images have never been returned to the UI. Publish under the
             // same lock without another allocation on this worker's failure path.
             *job.pending = std::move(result);
+            if (window)
+                PostMessageW(window, WM_APP + 2, 0, 0);
         }
-        PostMessageW(window, WM_APP + 2, 0, 0);
     }
-    CoUninitialize();
+    if (SUCCEEDED(com))
+        CoUninitialize();
 }
 std::shared_ptr<Image> Images::get(const std::wstring &url, const std::wstring &base) {
-    std::wstring key = imageUrl(url);
-    bool remote = isHttps(key);
-    if (!remote) {
-        if (url.find(L"://") != url.npos || url.starts_with(L"data:"))
-            return {};
-        std::wstring decoded(key.size() + 1, 0);
-        DWORD length = (DWORD)decoded.size();
-        if (SUCCEEDED(UrlUnescapeW(key.data(), decoded.data(), &length, URL_UNESCAPE_AS_UTF8))) {
-            decoded.resize(length);
-            key = std::move(decoded);
-        }
-        auto path = std::filesystem::path(key);
-        if (path.is_relative())
-            path = std::filesystem::path(base).parent_path() / path;
-        std::error_code error;
-        path = std::filesystem::absolute(path, error).lexically_normal();
-        auto root = path.root_name().wstring();
-        if (error || root.size() != 2 || root[1] != L':' ||
-            GetDriveTypeW(path.root_path().c_str()) == DRIVE_REMOTE) {
-            auto failed = std::make_shared<Image>();
-            failed->failed = true;
-            return failed;
-        }
-        key = path.wstring();
+    return state->get(url, base);
+}
+std::shared_ptr<Image> Images::State::get(const std::wstring &url, const std::wstring &base) {
+    auto key = imageKey(url, base);
+    if (key.empty()) {
+        auto failed = std::make_shared<Image>();
+        failed->failed = true;
+        return failed;
     }
+    bool remote = isHttps(key);
     std::lock_guard lock(mutex);
     auto it = cache.find(key);
     if (it != cache.end()) {
@@ -388,11 +445,6 @@ std::shared_ptr<Image> Images::get(const std::wstring &url, const std::wstring &
     }
     if (jobs.size() >= 16)
         return {};
-    // Network waits should not serialize an entire row of remote badges.
-    // Local-only documents keep the existing two-worker footprint.
-    size_t workerCount = remote ? 6 : 2;
-    while (workers.size() < workerCount)
-        workers.emplace_back([this] { run(); });
     size_t total = 0;
     for (auto &[k, v] : cache)
         total += v->pixels.size() + (v->svgSource ? v->svgSource->size() : 0);
@@ -406,12 +458,16 @@ std::shared_ptr<Image> Images::get(const std::wstring &url, const std::wstring &
     }
     auto result = std::make_shared<Image>();
     cache.emplace(key, result);
-    jobs.push_back({key, result, generationCancel});
-    cv.notify_one();
+    if (!enqueue({key, result, generationCancel}, remote ? 6 : 2))
+        return result;
     return {};
 }
 std::shared_ptr<Image> Images::raster(const std::shared_ptr<Image> &image, float pixelWidth,
                                       float pixelHeight, bool *pending) {
+    return state->raster(image, pixelWidth, pixelHeight, pending);
+}
+std::shared_ptr<Image> Images::State::raster(const std::shared_ptr<Image> &image, float pixelWidth,
+                                             float pixelHeight, bool *pending) {
     if (pending)
         *pending = false;
     if (!image || !image->svgSource || !image->ready || !std::isfinite(pixelWidth) ||
@@ -454,8 +510,8 @@ std::shared_ptr<Image> Images::raster(const std::shared_ptr<Image> &image, float
     }
     auto result = std::make_shared<Image>();
     cache.emplace(key, result);
-    jobs.push_back({key, result, generationCancel, image->svgSource, scale, image});
-    cv.notify_one();
+    if (!enqueue({key, result, generationCancel, image->svgSource, scale, image}, 2) && pending)
+        *pending = false;
     return image;
 }
 } // namespace vm

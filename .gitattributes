@@ -2,4 +2,7 @@
 *.bmp binary
 *.ico binary
 *.png binary
+*.jpg binary
+*.webp binary
+*.woff2 binary
 *.exe binary

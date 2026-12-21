@@ -3,12 +3,18 @@
 #include <mutex>
 
 namespace vm {
+inline bool hasUrlScheme(std::wstring_view value) {
+    auto colon = value.find(L':'), boundary = value.find_first_of(L"/\\?#");
+    return colon != value.npos && (boundary == value.npos || colon < boundary);
+}
 struct HeadingEntry {
     size_t offset = 0;
     unsigned level = 1;
     std::wstring title;
 };
+#ifdef VMD_TESTING
 std::vector<HeadingEntry> sourceOutline(std::wstring_view source);
+#endif
 std::optional<TextEdit> continueMarkdown(std::wstring_view line, size_t caret);
 TextEdit indentMarkdown(std::wstring_view source, size_t start, size_t end, bool outdent);
 enum class TableAction { AddRow, DeleteRow, AddColumn, DeleteColumn, Left, Center, Right };
@@ -28,7 +34,7 @@ struct FencePoint {
     FenceState state;
 };
 FenceState scanFenceLine(std::wstring_view line, FenceState state);
-std::vector<FencePoint> sourceFences(std::wstring_view source);
+std::vector<FencePoint> sourceFences(std::wstring_view source, const std::atomic_bool *cancel = nullptr);
 std::vector<SyntaxSpan> syntaxSpans(std::wstring_view source, FenceState initial = {},
                                     bool partialFirstLine = false);
 std::wstring replaceMatches(std::wstring_view source, std::wstring_view needle, std::wstring_view replacement,
@@ -44,15 +50,16 @@ std::filesystem::path copyImageAsset(const std::filesystem::path &source,
 class DraftRecovery {
     std::mutex mutex;
     bool closed = false;
-    std::filesystem::path snapshot;
+    std::filesystem::path snapshot, temporary;
 
   public:
     DraftRecovery();
     void write(std::wstring_view text, const std::filesystem::path &original);
-    void clear(bool close = false);
+    void clear(bool close = false) noexcept;
     struct Draft {
         std::filesystem::path snapshot, original;
-        std::wstring text;
+        std::wstring text, excerpt;
+        uint64_t modified = 0, bytes = 0;
     };
     static std::vector<Draft> list();
     static Draft read(const std::filesystem::path &snapshot);

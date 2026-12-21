@@ -22,3 +22,5 @@ Separate paragraphs:
 ![First](assets/badge-small.svg)
 
 ![Second](assets/badge-wide.svg)
+
+Status [<img src="assets/badge-small.svg" width="72" height="20" alt="Ready">](https://example.com/status) today.

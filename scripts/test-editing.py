@@ -16,6 +16,9 @@ isolate()
 options = argparse.ArgumentParser(description=__doc__)
 options.add_argument("--capture", action="store_true")
 options.add_argument(
+    "--reload-only", action="store_true", help="Run the external-change and reload workflow only"
+)
+options.add_argument(
     "--print-dialogs",
     action="store_true",
     help="Also check print dialogs and PDF output; requires Microsoft Print to PDF",
@@ -36,6 +39,7 @@ u.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
 u.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
 u.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
 u.GetWindowTextLengthW.argtypes = [w.HWND]
+u.GetWindowLongW.argtypes = [w.HWND, c.c_int]
 u.GetDlgItem.argtypes = [w.HWND, c.c_int]
 u.GetDlgItem.restype = w.HWND
 u.GetDlgCtrlID.argtypes = [w.HWND]
@@ -122,7 +126,7 @@ def wait(predicate, description):
 def dialog(title):
     if title in ("Create Markdown file", "File changed", "Unsaved Markdown", "Reload Markdown"):
         required = 6
-    elif title in ("Find", "Replace", "Print", "Print / PDF"):
+    elif title in ("Find", "Replace", "Print", "Print / PDF", "Recovered draft", "Document statistics"):
         required = 2
     else:
         required = 1
@@ -148,6 +152,18 @@ def command(hwnd, action):
 
 def editor_window():
     return next((h for h in windows(process.pid, hwnd) if class_name(h) == "VolturaMarkdownEditor"), None)
+
+
+def source_control(panel):
+    # EnumChildWindows can see the new panel before its Rich Edit child exists.
+    # Initial file verification also keeps that child read-only until it is safe to type.
+    def writable():
+        edit = u.GetDlgItem(panel, 100)
+        if not edit or not u.IsWindowVisible(edit) or not u.IsWindowEnabled(edit):
+            return None
+        return None if u.GetWindowLongW(edit, -16) & 0x0800 else edit  # GWL_STYLE, ES_READONLY
+
+    return wait(writable, "visible, writable Markdown source")
 
 
 def check_scrollbar_clipping(edit):
@@ -228,8 +244,11 @@ def capture(name, target=None):
 def filename_edit(picker):
     return wait(
         lambda: next(
-            (h for h in windows(process.pid, picker)
-             if class_name(h) == "Edit" and u.GetDlgCtrlID(h) in (1148, 1152, 1001)),
+            (
+                h
+                for h in windows(process.pid, picker)
+                if class_name(h) == "Edit" and u.GetDlgCtrlID(h) in (1148, 1152, 1001)
+            ),
             None,
         ),
         "native Save As filename field",
@@ -250,7 +269,11 @@ def check_dialog_theme(target, dark):
 def check_external_reload():
     global process, hwnd
     path = folder / "external.md"
-    initial = "# Original\n\n" + ("A paragraph to preserve the reading position.\n\n" * 100)
+    initial = (
+        "# Original\n\n"
+        + "".join(f"A paragraph to preserve the reading position {i}.\n\n" for i in range(100))
+        + "## Final section\n\nTail.\n"
+    )
     path.write_text(initial, encoding="utf-8")
     metrics = folder / "external.jsonl"
     process = subprocess.Popen(
@@ -309,11 +332,28 @@ def check_external_reload():
     try:
         hwnd = wait(lambda: visible("VolturaMarkdownWindow"), "reader with open file")
         wait(association, "default-app notice before external edit")
+        command(hwnd, 165)
+        chooser = dialog("Document outline")
+        set_text(u.GetDlgItem(chooser, 210), "final sec")
+        wait(lambda: text(u.GetDlgItem(chooser, 212)) == "Final section", "filter reader outline")
+        capture("reader-outline.png", chooser)
+        command(chooser, 1)
+        wait(lambda: scroll() > 900, "reader outline jump")
+        command(hwnd, 166)
+        wait(lambda: scroll() == 0, "back to reader start")
+        command(hwnd, 167)
+        wait(lambda: scroll() > 900, "forward to last heading")
+        u.PostMessageW(hwnd, 0x0104, 0x25, 1 << 29)
+        wait(lambda: scroll() == 0, "Alt+Left after outline")
+        print("PASS: filtered reader outline, Back and Forward preserve the reading position")
         u.PostMessageW(hwnd, 0x0100, 0x22, 0)  # Page Down
         wait(lambda: scroll() > 100, "reading position away from the start")
         time.sleep(0.5)
         before_focus = focus()
-        path.write_text(initial.replace("Original", "Updated"), encoding="utf-8")
+        before_rewrite = path.stat()
+        path.write_text(initial.replace("Original", "Modified"), encoding="utf-8")
+        assert path.stat().st_size == before_rewrite.st_size
+        os.utime(path, ns=(before_rewrite.st_atime_ns, before_rewrite.st_mtime_ns))
         toast = wait(change_notice, "reader external edit")
         assert text(toast) == "File was modified \u2014 reload?"
         assert text(u.GetDlgItem(toast, 153)) == "Reload"
@@ -337,16 +377,21 @@ def check_external_reload():
         assert not change_notice()
         command(hwnd, 161)
         panel = wait(editor_window, "editor after F5 reload")
+        wait(lambda: not association(), "Default-app notice hidden when editing")
+        edit = source_control(panel)
         wait(
-            lambda: text(u.GetDlgItem(panel, 100)) == initial.replace("Original", "Updated"),
+            lambda: text(edit) == initial.replace("Original", "Modified"),
             "F5 loaded the updated file",
         )
         command(hwnd, 164)
         wait(lambda: not editor_window(), "reader after checking F5 content")
 
         replacement = path.with_suffix(".tmp")
-        updated = initial.replace("Original", "Replacement")
+        updated = initial.replace("Original", "Reworked")
+        original_stat = path.stat()
         replacement.write_text(updated, encoding="utf-8")
+        assert replacement.stat().st_size == original_stat.st_size
+        os.utime(replacement, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
         replacement.replace(path)
         toast = wait(change_notice, "external replacement after Dismiss")
         before = u.SendMessageW(hwnd, 0x8028, 0, 0)
@@ -367,9 +412,8 @@ def check_external_reload():
         wait(lambda: rendered_documents() == 5 and not change_notice(), "retry finished")
         command(hwnd, 161)
         panel = wait(editor_window, "editor after reader reload")
-        edit = u.GetDlgItem(panel, 100)
+        edit = source_control(panel)
         wait(lambda: text(edit) == updated, "reader reload read the replacement")
-        time.sleep(0.2)
         set_text(edit, updated + "\nUnsaved draft\n")
         path.write_text("# Outside editor\n", encoding="utf-8")
         toast = wait(change_notice, "editor external edit")
@@ -420,7 +464,9 @@ def check_external_reload():
         assert not change_notice(), "old file changes must be ignored"
         second.write_text("# New file changed\n", encoding="utf-8")
         wait(change_notice, "new file is monitored")
-        print("PASS: reader and editor external file changes, F5 after dismissal, scroll, retry and draft safety")
+        print(
+            "PASS: reader and editor external file changes, F5 after dismissal, scroll, retry and draft safety"
+        )
     finally:
         if process.poll() is None:
             process.terminate()
@@ -428,6 +474,8 @@ def check_external_reload():
 
 
 check_external_reload()
+if args.reload_only:
+    raise SystemExit(0)
 
 
 for accept in (False, True):
@@ -455,10 +503,10 @@ for accept in (False, True):
         u.PostMessageW(hwnd, 0x0100, 0x7A, 0)  # F11: inspect a normal-size window.
         time.sleep(0.1)
         resize_window(1100, 780)
-        edit = u.GetDlgItem(panel, 100)
+        edit = source_control(panel)
         canvas = next(h for h in windows(process.pid, hwnd) if class_name(h) == "VolturaMarkdownCanvas")
         wait(lambda: u.IsWindowVisible(canvas) and u.IsWindowVisible(edit), "default wide live preview")
-        assert text(u.GetDlgItem(panel, 12)) == "Live: on"
+        assert text(u.GetDlgItem(panel, 12)) == "Split (active)"
         assert not path.exists(), "Create must defer disk writes until Save"
         code_source = '# test\n\n```json\n{\n\t"sip": "sop",\n\t"hip: "hop"\n}\n```\n\nsdfdf\n'
         for entry in ("typed", "pasted"):
@@ -474,12 +522,21 @@ for accept in (False, True):
                 value = c.create_unicode_buffer(code_source)
                 u.SendMessageW(edit, 0x00C2, 1, c.cast(value, c.c_void_p).value)
             assert text(edit) == code_source, (entry, repr(text(edit)))
+
             def code_painted():
-                rows = [json.loads(line) for line in metrics.read_text().splitlines()[previous_rows:]
-                        if line.endswith("}")]
-                return any(row.get("source_units") == len(code_source) and row.get("code_blocks") == 1
-                           and row.get("full_width_code_blocks") == 1
-                           and row.get("code_buttons") == 1 for row in rows)
+                rows = [
+                    json.loads(line)
+                    for line in metrics.read_text().splitlines()[previous_rows:]
+                    if line.endswith("}")
+                ]
+                return any(
+                    row.get("source_units") == len(code_source)
+                    and row.get("code_blocks") == 1
+                    and row.get("full_width_code_blocks") == 1
+                    and row.get("code_buttons") == 1
+                    for row in rows
+                )
+
             wait(code_painted, f"{entry} JSON fence has a block and copy button")
             for mode in ("dark", "light"):
                 if mode == "light":
@@ -488,17 +545,24 @@ for accept in (False, True):
                 capture(f"code-{entry}-{mode}.png")
                 if args.capture:
                     from PIL import Image
+
                     u.SendMessageW(canvas, 0x802D, 0, 0)
                     frame, canvas_rect = w.RECT(), w.RECT()
                     u.GetWindowRect(hwnd, c.byref(frame))
                     u.GetWindowRect(canvas, c.byref(canvas_rect))
                     image_path = folder / f"code-{entry}-{mode}.png"
-                    with Image.open(image_path) as screenshot, Image.open(str(metrics) + ".canvas.bmp") as preview:
-                        screenshot.paste(preview, (canvas_rect.left - frame.left, canvas_rect.top - frame.top))
+                    with (
+                        Image.open(image_path) as screenshot,
+                        Image.open(str(metrics) + ".canvas.bmp") as preview,
+                    ):
+                        screenshot.paste(
+                            preview, (canvas_rect.left - frame.left, canvas_rect.top - frame.top)
+                        )
                         screenshot.save(image_path)
             command(hwnd, 103)
         set_text(edit, "")
         print("PASS: typed and pasted JSON fences render a code block with a copy button")
+
         # Exercise the actual split handle in both layouts and themes, before typing.
         def bounds_in_panel(window):
             rect = w.RECT()
@@ -523,37 +587,49 @@ for accept in (False, True):
                 y = (before.top + before.bottom) // 2 if vertical else before.top - gap
                 delta = round(80 * u.GetDpiForWindow(hwnd) / 96)
                 end_x, end_y = (x + delta, y) if vertical else (x, y + delta)
+
                 def drag(start_x, start_y, finish_x, finish_y):
                     u.SendMessageW(panel, 0x0201, 1, start_x | (start_y << 16))
                     u.SendMessageW(panel, 0x0200, 1, finish_x | (finish_y << 16))
                     u.SendMessageW(panel, 0x0202, 0, finish_x | (finish_y << 16))
+
                 drag(x, y, end_x, end_y)
                 after = bounds_in_panel(canvas)
                 movement = after.left - before.left if vertical else after.top - before.top
                 assert abs(movement - delta) <= 2, "split grip must resize the preview"
                 assert text(edit) == "", "split drag must not edit the draft"
                 time.sleep(0.1)
-                capture(f"split-{'vertical' if vertical else 'horizontal'}-{'dark' if night else 'light'}.png")
+                capture(
+                    f"split-{'vertical' if vertical else 'horizontal'}-{'dark' if night else 'light'}.png"
+                )
                 if args.capture:
                     # PrintWindow cannot capture the D2D child. Composite its
                     # software-rendered test capture into the native chrome image.
                     from PIL import Image
+
                     u.SendMessageW(canvas, 0x802D, 0, 0)
                     canvas_image = Image.open(str(metrics) + ".canvas.bmp")
                     frame, canvas_rect = w.RECT(), w.RECT()
                     u.GetWindowRect(hwnd, c.byref(frame))
                     u.GetWindowRect(canvas, c.byref(canvas_rect))
-                    image_path = folder / f"split-{'vertical' if vertical else 'horizontal'}-{'dark' if night else 'light'}.png"
+                    image_path = (
+                        folder
+                        / f"split-{'vertical' if vertical else 'horizontal'}-{'dark' if night else 'light'}.png"
+                    )
                     with Image.open(image_path) as screenshot:
-                        screenshot.paste(canvas_image, (canvas_rect.left - frame.left, canvas_rect.top - frame.top))
+                        screenshot.paste(
+                            canvas_image, (canvas_rect.left - frame.left, canvas_rect.top - frame.top)
+                        )
                         screenshot.save(image_path)
                 drag(end_x, end_y, x, y)
                 # Watch every resize step with populated content. An intermediate
                 # full-window canvas move can copy source pixels into the preview.
                 set_text(edit, code_source)
                 time.sleep(0.5)
+
                 def probe(index):
                     return u.SendMessageW(hwnd, 0x802E, index, 0)
+
                 u.SendMessageW(panel, 0x0201, 1, x | (y << 16))
                 for step in list(range(1, 17)) + list(range(15, -1, -1)):
                     move_x = x + round(delta * step / 16) if vertical else x
@@ -562,12 +638,18 @@ for accept in (False, True):
                     u.SendMessageW(panel, 0x0200, 1, move_x | (move_y << 16))
                     assert probe(0) == 1, "drag must move the canvas directly to its final bounds"
                     assert probe(1) == 1, (
-                        "drag must present one completed preview before returning", vertical, night, step,
-                        probe(0), probe(1),
+                        "drag must present one completed preview before returning",
+                        vertical,
+                        night,
+                        step,
+                        probe(0),
+                        probe(1),
                     )
                     assert probe(2) == 0, "resize must keep formatted preview active"
                     assert probe(3) == viewport, "split drag must not relayout the whole application"
-                    assert u.SendMessageW(hwnd, 0x8029, 0, 0) == 1, "each drag frame needs a matching D2D buffer"
+                    assert (
+                        u.SendMessageW(hwnd, 0x8029, 0, 0) == 1
+                    ), "each drag frame needs a matching D2D buffer"
                 u.SendMessageW(panel, 0x0202, 0, x | (y << 16))
                 assert text(edit) == code_source, "rapid resizing must preserve the source"
                 # Emulate stale document pixels left behind by a moved pane.
@@ -576,8 +658,8 @@ for accept in (False, True):
                 source_rect, preview_rect = bounds_in_panel(edit), bounds_in_panel(canvas)
                 margin = (
                     w.RECT(source_rect.right, source_rect.top, preview_rect.left, panel_rect.bottom)
-                    if vertical else
-                    w.RECT(0, source_rect.bottom, panel_rect.right, preview_rect.top)
+                    if vertical
+                    else w.RECT(0, source_rect.bottom, panel_rect.right, preview_rect.top)
                 )
                 g = c.WinDLL("gdi32")
                 g.CreateSolidBrush.argtypes = [w.DWORD]
@@ -604,12 +686,19 @@ for accept in (False, True):
                 actual = g.GetPixel(dc, sample_x, sample_y)
                 u.ReleaseDC(panel, dc)
                 expected = 0x191310 if night else 0xFDFBFA
-                assert actual == expected, ("divider margin retains stale document pixels", vertical, night, hex(actual))
+                assert actual == expected, (
+                    "divider margin retains stale document pixels",
+                    vertical,
+                    night,
+                    hex(actual),
+                )
                 set_text(edit, "")
                 time.sleep(0.5)
             command(hwnd, 103)  # Restore dark theme.
         resize_window(1100, 780)
-        print("PASS: split grips resize both layouts/themes with one final canvas move and completed preview per drag step")
+        print(
+            "PASS: split grips resize both layouts/themes with one final canvas move and completed preview per drag step"
+        )
         navigation_source = (
             "[Jump](#%64estination-1)\n\n## Destination\n\n" + "Paragraph before destination.\n\n" * 200
         )
@@ -703,15 +792,19 @@ for accept in (False, True):
         heading = wrapped_source.index("### AI Assistant")
         heading_line = u.SendMessageW(edit, 0x0436, 0, heading)
         u.SendMessageW(edit, 0x00B6, 0, heading_line - u.SendMessageW(edit, 0x00CE, 0, 0))
-        wait(lambda: abs(u.SendMessageW(hwnd, 0x8028, 0, 0) - 1 - heading) < 3,
-             "wrapped source heading aligns with preview")
+        wait(
+            lambda: abs(u.SendMessageW(hwnd, 0x8028, 0, 0) - 1 - heading) < 3,
+            "wrapped source heading aligns with preview",
+        )
         for direction in (0, 1, 0):
             u.SendMessageW(hwnd, 0x0115, direction, 0)
             time.sleep(0.1)
         assert u.SendMessageW(edit, 0x00CE, 0, 0) < heading_line
         command(panel, 12)
-        wait(lambda: u.SendMessageW(edit, 0x00BA, 0, 0) == wrapped_source.count("\n") + 1,
-             "full-width source restores unwrapped lines")
+        wait(
+            lambda: u.SendMessageW(edit, 0x00BA, 0, 0) == wrapped_source.count("\n") + 1,
+            "full-width source restores unwrapped lines",
+        )
         command(panel, 12)
         wait(lambda: u.SendMessageW(edit, 0x00BA, 0, 0) == wrapped_lines, "split source wraps again")
         assert text(edit) == wrapped_source, "view changes preserve source"
@@ -738,9 +831,9 @@ for accept in (False, True):
             for step in range(5):
                 u.SendMessageW(edit, 0x020A, ((-120) & 0xFFFF) << 16, 0)
                 time.sleep(0.03)
-                assert u.SendMessageW(hwnd, 0x8028, 0, 0) == bottom_position, (
-                    f"{mode} source wheel moved preview away from bottom"
-                )
+                assert (
+                    u.SendMessageW(hwnd, 0x8028, 0, 0) == bottom_position
+                ), f"{mode} source wheel moved preview away from bottom"
             bottom_samples = []
             for step in range(30):
                 u.SendMessageW(canvas, 0x020A, ((-120) & 0xFFFF) << 16, 0)
@@ -769,6 +862,17 @@ for accept in (False, True):
         command(panel, 9)
         time.sleep(0.1)
         capture("editor-dark.png")
+        u.SendMessageW(edit, 0x00B1, 2, 7)
+        command(panel, 64)
+        statistics = dialog("Document statistics")
+        summary = "\n".join(text(h) for h in windows(process.pid, statistics) if class_name(h) == "Static")
+        assert "Selection\n1 word" in summary and "5 characters" in summary, summary
+        assert "Line 1" in summary and "Column 3" in summary, summary
+        capture("statistics-dark.png", statistics)
+        command(statistics, 2)
+        wait(lambda: not u.IsWindowVisible(statistics), "close statistics")
+        assert text(edit) == source
+        print("PASS: optional statistics report source, selection and position without changing the draft")
         for action, title in ((51, "Replace"),):
             command(panel, action)
             find = dialog(title)
@@ -811,8 +915,7 @@ for accept in (False, True):
                 if title in ("Open", "Save As"):
                     wait(
                         lambda: any(
-                            class_name(h) == "SHELLDLL_DefView"
-                            for h in windows(process.pid, picker)
+                            class_name(h) == "SHELLDLL_DefView" for h in windows(process.pid, picker)
                         ),
                         "Explorer-style " + title + " dialog",
                     )
@@ -945,11 +1048,17 @@ for accept in (False, True):
                     live_source += "More live text.\n"
                     set_text(edit, live_source)
                     wait(live_painted, "stable live content refresh")
-                    assert u.SendMessageW(hwnd, 0x802E, 3, 0) == viewport, "typing must not resize the application"
-                    assert u.SendMessageW(hwnd, 0x802E, 4, 0) == icon_paints, "typing must not repaint unchanged header icons"
+                    assert (
+                        u.SendMessageW(hwnd, 0x802E, 3, 0) == viewport
+                    ), "typing must not resize the application"
+                    assert (
+                        u.SendMessageW(hwnd, 0x802E, 4, 0) == icon_paints
+                    ), "typing must not repaint unchanged header icons"
                     canvas_after = w.RECT()
                     u.GetWindowRect(canvas, c.byref(canvas_after))
-                    assert bytes(canvas_before) == bytes(canvas_after), "preview geometry must stay stable while typing"
+                    assert bytes(canvas_before) == bytes(
+                        canvas_after
+                    ), "preview geometry must stay stable while typing"
         resize_window(1100, 780)
         print("PASS: repeated live revisions preserve preview geometry in both themes and layouts")
         source_rect, preview_rect = w.RECT(), w.RECT()
@@ -1008,8 +1117,10 @@ for accept in (False, True):
                     for h in windows(process.pid)
                     if class_name(h) == "#32770"
                     and text(h) == "Confirm Save As"
-                    and any(class_name(child) == "Button" and text(child) == "&No"
-                            for child in windows(process.pid, h))
+                    and any(
+                        class_name(child) == "Button" and text(child) == "&No"
+                        for child in windows(process.pid, h)
+                    )
                 ),
                 None,
             ),
@@ -1017,8 +1128,9 @@ for accept in (False, True):
         )
         assert not u.GetPropW(overwrite, "VolturaDialogColors")
         capture("overwrite-light.png", overwrite)
-        no_button = next(h for h in windows(process.pid, overwrite)
-                         if class_name(h) == "Button" and text(h) == "&No")
+        no_button = next(
+            h for h in windows(process.pid, overwrite) if class_name(h) == "Button" and text(h) == "&No"
+        )
         u.PostMessageW(no_button, 0x00F5, 0, 0)
         save_dialog = dialog("Save As")
         name_edit = filename_edit(save_dialog)
@@ -1048,7 +1160,13 @@ for accept in (False, True):
         time.sleep(0.1)
         assert second_path.read_text(encoding="utf-8") == "external" and "unsaved" in text(edit)
         command(hwnd, 162)
-        command(dialog("File changed"), 6)
+        conflict = dialog("File changed")
+        second_path.write_text("changed again while confirming", encoding="utf-8")
+        command(conflict, 6)
+        wait(lambda: not u.IsWindow(conflict), "first conflict closed")
+        conflict = dialog("File changed")
+        assert second_path.read_text(encoding="utf-8") == "changed again while confirming"
+        command(conflict, 6)
         wait(lambda: " *" not in text(hwnd), "explicit overwrite")
         assert "unsaved" in second_path.read_text(encoding="utf-8")
         set_text(edit, draft + "discard me")
@@ -1071,10 +1189,10 @@ for accept in (False, True):
             resize_window(window_width, 780)
             command(hwnd, 161)
             panel = wait(editor_window, "reopen saved document for scaling regression")
-            edit = u.GetDlgItem(panel, 100)
+            edit = source_control(panel)
             if not u.IsWindowVisible(edit):
                 command(panel, 2)
-            if text(u.GetDlgItem(panel, 12)) != "Live: on":
+            if text(u.GetDlgItem(panel, 12)) != "Split (active)":
                 command(panel, 12)
             wait(lambda: u.IsWindowVisible(canvas), "live preview before returning to reader")
             time.sleep(0.3)  # Let the posted preview layout and paint finish before leaving.
@@ -1102,7 +1220,11 @@ for accept in (False, True):
         resize_window(720, 780)
         command(hwnd, 160)
         panel = wait(editor_window, "compact untitled draft")
-        wait(lambda: text(u.GetDlgItem(panel, 12)) == "Live", "compact source-first mode")
+        wait(
+            lambda: text(u.GetDlgItem(panel, 12)) == "Split"
+            and text(u.GetDlgItem(panel, 17)) == "Source (active)",
+            "compact source-first mode",
+        )
         wait(lambda: not u.IsWindowVisible(canvas), "compact source/preview toggle")
         command(hwnd, 164)
         wait(lambda: not editor_window(), "finish compact untitled draft")
@@ -1135,8 +1257,7 @@ try:
     )
     command(hwnd, 160)
     panel = wait(editor_window, "recovery test editor")
-    edit = wait(lambda: u.GetDlgItem(panel, 100), "recovery source control")
-    wait(lambda: u.IsWindowEnabled(edit), "recovery source ready")
+    edit = source_control(panel)
     for index in range(50):
         u.SendMessageW(edit, 0x0102, ord("x"), 1)
         time.sleep(0.08)
@@ -1167,8 +1288,21 @@ try:
     )
     command(hwnd, 160)
     panel = wait(editor_window, "discard recovery test editor")
-    edit = wait(lambda: u.GetDlgItem(panel, 100), "discard source control")
-    wait(lambda: u.IsWindowEnabled(edit), "discard source ready")
+    edit = source_control(panel)
+    recover_button = wait(lambda: u.GetDlgItem(panel, 16), "Recover command")
+    wait(lambda: u.IsWindowVisible(recover_button), "automatic discovery of crashed draft")
+    command(panel, 16)
+    chooser = dialog("Recover draft")
+    set_text(u.GetDlgItem(chooser, 210), "no such draft")
+    wait(lambda: not u.IsWindowEnabled(u.GetDlgItem(chooser, 1)), "empty recovery filter")
+    set_text(u.GetDlgItem(chooser, 210), "xxxxxxxx")
+    wait(lambda: "xxxxxxxx" in text(u.GetDlgItem(chooser, 212)), "draft preview")
+    capture("recover-draft.png", chooser)
+    command(chooser, 1)
+    command(dialog("Recovered draft"), 2)
+    wait(lambda: text(edit).startswith("xxxxxxxx") and " *" in text(hwnd), "unsaved recovered source")
+    assert not u.IsWindowVisible(recover_button), "restored draft no longer offered in this editor"
+    print("PASS: Recover appears after a crash, filters and previews drafts, then opens an unsaved copy")
     set_text(edit, "discard recovery")
     wait(lambda: list(recovery_dir.glob(f"{process.pid}-*.draft")), "discard checkpoint")
     u.PostMessageW(hwnd, 0x0010, 0, 0)

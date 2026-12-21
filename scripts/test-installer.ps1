@@ -1,3 +1,5 @@
+param([string]$AppBinary)
+
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $compiler = Get-Command makensis.exe -ErrorAction SilentlyContinue
@@ -9,6 +11,11 @@ if ($project -notmatch 'project\(VolturaMarkdown VERSION (\d+\.\d+\.\d+)') {
     throw 'Project version missing.'
 }
 $releaseVersion = $Matches[1]
+# Use the exact candidate without replacing dist's previously signed release.
+if (!$AppBinary) { $AppBinary = Join-Path $repo 'dist\vmd.exe' }
+$AppBinary = (Resolve-Path -LiteralPath $AppBinary).Path
+& python (Join-Path $PSScriptRoot 'verify-package.py') $AppBinary
+if ($LASTEXITCODE) { throw 'Installer testing requires a verified production executable.' }
 $identity = [Guid]::NewGuid().ToString('N')
 $productKey = "VolturaMarkdown-Test-$identity"
 $shortcutName = "Voltura Markdown Test $identity"
@@ -23,7 +30,7 @@ $preferencesBefore = if (Test-Path -LiteralPath $preferences) {
 }
 
 # A separate compiled identity isolates the test's Installed apps entry and shortcut.
-& $compiler.Source /WX /V2 "/DVERSION=$releaseVersion" "/DOUTPUT=$installer" "/DPRODUCT_KEY=$productKey" "/DSHORTCUT_NAME=$shortcutName" (Join-Path $PSScriptRoot 'installer.nsi')
+& $compiler.Source /WX /V2 "/DVERSION=$releaseVersion" "/DAPP_BINARY=$AppBinary" "/DOUTPUT=$installer" "/DPRODUCT_KEY=$productKey" "/DSHORTCUT_NAME=$shortcutName" (Join-Path $PSScriptRoot 'installer.nsi')
 if ($LASTEXITCODE) { throw 'Smoke-test installer build failed.' }
 
 try {
@@ -38,7 +45,7 @@ try {
     $process = Start-Process -FilePath $installer -ArgumentList @('/S', "/D=$installDir") -Wait -PassThru -WindowStyle Hidden
     if ($process.ExitCode) { throw "Install failed: $($process.ExitCode)" }
     $installed = Join-Path $installDir 'vmd.exe'
-    $expected = (Get-FileHash -LiteralPath (Join-Path $repo 'dist\vmd.exe') -Algorithm SHA256).Hash
+    $expected = (Get-FileHash -LiteralPath $AppBinary -Algorithm SHA256).Hash
     if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $expected) {
         throw 'Installed executable differs from the verified portable binary.'
     }

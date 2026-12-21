@@ -22,7 +22,7 @@ inline void goalBugRegressions(const std::filesystem::path &folder) {
     auto doc = parse(L"[local](other.md#part:one)");
     doc.path = folder / L"source.md";
     check(exportHtml(doc).find("other.md#part:one") != std::string::npos &&
-              rebaseLocalLinks(doc.source, doc.path, folder / L"sub/copy.md") ==
+              rebaseLocalLinks(doc.source(), doc.path, folder / L"sub/copy.md") ==
                   L"[local](../other.md#part:one)",
           "004 colons in local fragments are not URL schemes");
     const std::wstring table = L"Prose with a | character\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n";
@@ -67,7 +67,7 @@ inline void goalBugRegressions(const std::filesystem::path &folder) {
     doc.path = folder / L"source.md";
     std::atomic_bool cancel = false;
     auto diagnostics = validateDraft(doc, cancel);
-    check(diagnostics.size() == 1 && diagnostics[0].offset == doc.source.find(L"missing\\(") &&
+    check(diagnostics.size() == 1 && diagnostics[0].offset == doc.source().find(L"missing\\(") &&
               diagnostics[0].length == std::wstring_view(L"missing\\(file\\).md").size(),
           "011 escaped link diagnostics select the raw destination");
     doc = parse(L"[Jump](#nested)\n\n<table><tr><td><h2 id='nested'>Nested</h2></td></tr></table>\n");

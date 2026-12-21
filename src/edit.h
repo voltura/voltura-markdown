@@ -1,6 +1,6 @@
 #pragma once
-#include "file-stamp.h"
 #include "document.h"
+#include "file-stamp.h"
 #include <optional>
 
 namespace vm {
@@ -34,13 +34,16 @@ std::wstring markdownFileDestination(const std::filesystem::path &path);
 struct FileBaseline {
     std::string bytes;
     bool exists = false;
+    FileStamp stamp;
 };
 FileBaseline readBaseline(const std::filesystem::path &path);
 struct SaveResult {
     FileStamp stamp;
     enum Status { Saved, Conflict, NeedsUtf8, Failed } status = Failed;
+    // Saved bytes on success, or the exact version that caused a conflict.
     FileBaseline baseline;
-    std::wstring error;
+    std::shared_ptr<const std::wstring> sourceBuffer;
+    std::wstring encoding, error;
 };
 SaveResult saveDraft(const std::filesystem::path &path, std::wstring_view text, const FileBaseline &expected,
                      const FileBaseline &original, bool utf8 = false);
@@ -48,5 +51,7 @@ struct Diagnostic {
     size_t offset = 0, length = 0, line = 1;
     std::wstring message;
 };
+#ifdef VMD_TESTING
 std::vector<Diagnostic> validateDraft(const Document &document, const std::atomic_bool &cancel);
+#endif
 } // namespace vm

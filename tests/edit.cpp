@@ -2,10 +2,13 @@
 #include "bug-regressions.h"
 #include "editor.h"
 #include "goal-bug-regressions.h"
+#include "writing-stats.h"
 #include <algorithm>
+#include <barrier>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 using namespace vm;
 void require(bool condition, const char *message) {
@@ -201,6 +204,25 @@ int main(int argc, char **argv) {
                         html.find("javascript:") == html.npos && html.find("text-align:right") != html.npos,
                     "HTML formatting and escaped inactive content");
             auto linked = parse(L"[file](folder/a%20%C3%A5.md#title)\n\n![image](C:/images/a.png)\n");
+            auto tasks = parse(L"Ä \U0001f600\n\n7. [x] Done\n8. Next\n   - [ ] Child\n9. Last\n\n"
+                               L"> [!WARNING]\n> **Keep** your files.\n\n~~~cpp\nint n;\n~~~\n",
+                               nullptr, 0xffffffff, true);
+            require(tasks.tasks.size() == 2 && tasks.tasks[0].source == tasks.source().find(L"[x]") + 1 &&
+                        tasks.tasks[1].source == tasks.source().find(L"[ ]") + 1,
+                    "task marker locations count UTF-16 including supplementary characters");
+            auto semantic = exportHtml(tasks);
+            require(semantic.find("<ol start=\"7\"><li") != semantic.npos &&
+                        semantic.find("<ul><li class=\"task-list-item\">") != semantic.npos &&
+                        semantic.find("checkbox\" disabled checked>") != semantic.npos &&
+                        semantic.find("</li></ul></li><li>") != semantic.npos &&
+                        semantic.find("8.  Next") == semantic.npos &&
+                        tasks.text.find(L"8.  Next") != tasks.text.npos &&
+                        semantic.find("☐") == semantic.npos &&
+                        semantic.find("<aside class=\"markdown-alert markdown-alert-warning\">") !=
+                            semantic.npos &&
+                        semantic.find("<strong>Warning</strong>") != semantic.npos &&
+                        semantic.find("<pre><code class=\"language-cpp\">") != semantic.npos,
+                    "HTML preserves nested list, task, alert and fenced code semantics");
             auto mixedHeaders = exportHtml(parse(L"<table><tr><th>Label</th><td>Value</td></tr></table>\n"));
             auto mixedRoundTrip = parse(fromUtf8(mixedHeaders));
             require(mixedRoundTrip.blocks.front().cells[0].header &&
@@ -209,6 +231,19 @@ int main(int argc, char **argv) {
             auto sized = exportHtml(parse(L"<img src='icon.png' width='96' height='96'>\n"));
             require(sized.find("width=\"96\" height=\"96\"") != sized.npos,
                     "HTML export preserves explicit image dimensions");
+            auto icons =
+                parse(L"State [<img src='ok.png' width='20' height='20' alt='Ready'>](https://example.com) "
+                      L"and <img src='misc.png' width='16' height='16' alt=''> end\n");
+            auto iconsHtml = exportHtml(icons);
+            require(icons.blocks.size() == 1 && icons.blocks.front().image &&
+                        icons.blocks.front().image->icons && icons.blocks.front().image->icons->size() == 2 &&
+                        icons.text.starts_with(L"State Ready and ") &&
+                        icons.blocks.front().runs.size() == 1 &&
+                        iconsHtml.find("State <a href=\"https://example.com\">") != iconsHtml.npos &&
+                        iconsHtml.find("alt=\"Ready\" width=\"20\" height=\"20\"") != iconsHtml.npos &&
+                        iconsHtml.find("alt=\"\" width=\"16\" height=\"16\"> end") != iconsHtml.npos &&
+                        iconsHtml.find("\xef\xbf\xbc") == iconsHtml.npos,
+                    "small icons keep their link, accessible alt and location in prose and HTML");
             auto badges = exportHtml(parse(L"[![One](one.svg)](https://example.com/one)\n"
                                            L"[![Two](two.svg)](https://example.com/two)\n"));
             require(badges.find("<p><a href=\"https://example.com/one\"><img src=\"one.svg\"") !=
@@ -399,6 +434,25 @@ int main(int argc, char **argv) {
             require(DraftRecovery::read(damaged).text == L"Valid å😀 \ufffd",
                     "063 valid UTF-8 including an intentional replacement character remains recoverable");
             std::filesystem::remove(damaged);
+            std::ofstream(damaged, std::ios::binary) << "VMD-DRAFT-2\n0\n25\ntruncated";
+            bool truncated = false;
+            try {
+                DraftRecovery::read(damaged);
+            } catch (const std::exception &) {
+                truncated = true;
+            }
+            require(truncated && DraftRecovery::list().size() == 1, "reject truncated version-2 draft");
+            std::filesystem::remove(damaged);
+            auto now = std::filesystem::file_time_type::clock::now();
+            for (int i = 0; i < 104; ++i) {
+                auto named = snapshot.parent_path() / (L"old" + std::to_wstring(i) + L".draft");
+                std::ofstream(named, std::ios::binary) << "VMD-DRAFT-1\n0\nDraft number " << i << "\nOther";
+                std::filesystem::last_write_time(named, now + std::chrono::seconds(i + 1));
+            }
+            auto recent = DraftRecovery::list();
+            require(recent.size() == 100 && recent.front().excerpt == L"Draft number 103" &&
+                        recent.back().excerpt == L"Draft number 4" && recent.front().bytes > 0,
+                    "newest 100 recovery snapshots show bounded excerpts and sizes");
             state->write(L"stale", {});
             require(!std::filesystem::exists(snapshot),
                     "closed recovery writer cannot resurrect discarded draft");
@@ -524,6 +578,20 @@ int main(int argc, char **argv) {
         cancel = false;
         auto path = folder / L"å draft.md";
         FileBaseline none;
+        {
+            auto stats = writingStats(L"# Hello-world!\nÅngström 😀 two", 15, 26, cancel);
+            require(stats.words == 3 && stats.lines == 2 && stats.line == 2 && stats.column == 1 &&
+                        stats.selectedCharacters == 10 && stats.selectedWords == 1,
+                    "on-demand statistics count Unicode scalars, lines and selected words");
+            auto marks = writingStats(L"l’été A\u030Angstro\u0308m", 1, 2, cancel);
+            require(marks.words == 2 && !marks.selectedWords && marks.selectedCharacters == 1,
+                    "combining accents stay within words and an isolated apostrophe is not a word");
+            require(writingStats(L"end-to-end", 3, 4, cancel).selectedWords == 0 &&
+                        writingStats(L"end-to-end", 3, 7, cancel).selectedWords == 1,
+                    "selection word count excludes punctuation outside the selected letters");
+            require(writingSummary(L"x", 0, 0, none, cancel).find(L"1 word") != std::wstring::npos,
+                    "new draft statistics");
+        }
         auto saved = saveDraft(path, L"# New\n", none, none);
         require(saved.status == SaveResult::Saved && saved.baseline.bytes == "# New\r\n",
                 "new UTF8 CRLF save");
@@ -551,6 +619,65 @@ int main(int argc, char **argv) {
         require(saveDraft(path, L"mine", external, external).status == SaveResult::Conflict,
                 "external changes protected");
         require(readBaseline(path).bytes == "external", "conflict preserves original");
+        auto consent = saveDraft(path, L"mine", external, external);
+        require(consent.status == SaveResult::Conflict && consent.baseline.bytes == "external",
+                "overwrite consent carries the observed file");
+        auto other = folder / L"other.md";
+        std::ofstream(other) << "EXTERNAL";
+        std::filesystem::last_write_time(other, std::filesystem::last_write_time(path));
+        require(MoveFileExW(other.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) &&
+                    fileStamp(path) != consent.baseline.stamp,
+                "same-size timestamp-preserving replacement changes identity");
+        auto repeated = saveDraft(path, L"mine", consent.baseline, external);
+        require(repeated.status == SaveResult::Conflict && repeated.baseline.bytes == "EXTERNAL" &&
+                    readBaseline(path).bytes == "EXTERNAL",
+                "second external write requires fresh consent");
+        require(saveDraft(path, L"mine", repeated.baseline, external).status == SaveResult::Saved,
+                "consent for the current version succeeds");
+        {
+            auto before = readBaseline(path);
+            auto timestamp = std::filesystem::last_write_time(path);
+            Sleep(10);
+            {
+                std::fstream change(path, std::ios::binary | std::ios::in | std::ios::out);
+                change.seekp(-4, std::ios::end);
+                change.write("your", 4); // Preserve the original BOM and length.
+            }
+            std::filesystem::last_write_time(path, timestamp);
+            auto after = readBaseline(path);
+            require(before.stamp.sameVersion(after.stamp) && before.bytes != after.bytes,
+                    "in-place change fixture retains file identity, size and last-write time");
+            require(!after.stamp.changeTime || before.stamp.changeTime != after.stamp.changeTime,
+                    "NTFS change time detects an in-place rewrite with restored timestamp");
+            require(saveDraft(path, L"stale", before, before).status == SaveResult::Conflict,
+                    "byte comparison detects in-place same length and time edits");
+            if (after.stamp.changeTime) {
+                SaveTarget target{path, before.stamp};
+                require(!target.matches(after.stamp),
+                        "native overwrite consent expires on in-place rewrites");
+            }
+        }
+        // Both editors hold the same old version. Exactly one save must win
+        // and the other must prompt for the bytes that actually won.
+        for (unsigned repeat = 0; repeat < 8; ++repeat) {
+            auto version = readBaseline(path);
+            SaveResult a, b;
+            std::barrier gate(2);
+            std::thread first([&] {
+                gate.arrive_and_wait();
+                a = saveDraft(path, L"window one", version, version);
+            });
+            gate.arrive_and_wait();
+            b = saveDraft(path, L"window two", version, version);
+            first.join();
+            if (b.status == SaveResult::Saved)
+                std::swap(a, b);
+            auto current = readBaseline(path);
+            require(a.status == SaveResult::Saved && b.status == SaveResult::Conflict &&
+                        current.bytes == b.baseline.bytes && current.bytes == a.baseline.bytes &&
+                        a.stamp == current.stamp,
+                    "simultaneous window saves preserve the winner and return one actionable conflict");
+        }
         for (bool le : {true, false}) {
             std::string bytes = le ? "\xff\xfe" : "\xfe\xff";
             for (auto c : std::wstring(L"å\r\n")) {
@@ -584,12 +711,19 @@ int main(int argc, char **argv) {
                 "readonly failure");
         require(readBaseline(path).bytes == baseline.bytes, "failed save preserves original");
         SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        {
+            auto broken = std::wstring(1, (wchar_t)0xd800);
+            auto invalidPath = folder / L"incomplete.md";
+            require(saveDraft(invalidPath, broken, {}, {}).status == SaveResult::Failed &&
+                        !std::filesystem::exists(invalidPath),
+                    "never save a replacement character for an incomplete surrogate");
+        }
         HWND owner = CreateWindowW(L"STATIC", L"Editor tests", WS_OVERLAPPEDWINDOW, 0, 0, 1000, 700, nullptr,
                                    nullptr, GetModuleHandleW(nullptr), nullptr);
         {
             Editor editor(owner, parse(L""), false, 96);
             require(!editor.isLive(), "compact edit sessions retain source-first mode");
-            editor.verify();
+            editor.verify(folder);
         }
         SetWindowPos(owner, nullptr, 0, 0, 1400, 800, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         {

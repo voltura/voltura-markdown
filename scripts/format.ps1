@@ -22,7 +22,7 @@ if ($version -notmatch 'version 22\.1\.3\b') {
 Push-Location $repo
 try {
     $sources = Get-ChildItem -LiteralPath src, tests, scripts -Recurse -File |
-        Where-Object { $_.Extension -in '.cpp', '.h' } |
+        Where-Object { $_.Extension -in '.cpp', '.h', '.inl' } |
         ForEach-Object { $_.FullName }
     if ($Check) {
         & $ClangFormat --dry-run --Werror @sources

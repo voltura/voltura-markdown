@@ -1,6 +1,7 @@
 #pragma once
 #include "edit.h"
-#include "editor-tools.h"
+#include "editor-analysis.h"
+#include "save-dialog.h"
 #include "search.h"
 #include <array>
 #include <commctrl.h>
@@ -16,12 +17,14 @@ class Editor {
     struct Job;
     struct Auxiliary;
     HWND owner = nullptr, panel = nullptr, input = nullptr, warningList = nullptr, tooltip = nullptr;
-    std::array<HWND, 15> buttons{};
+    std::array<HWND, 17> buttons{};
     HFONT font = nullptr, mono = nullptr;
+    std::array<HFONT, 3> styleFonts{};
+    void releaseStyles();
     HBRUSH background = nullptr;
     HMODULE richEdit = nullptr;
     bool dark = false, ready = false, updating = false, preview = false, expanded = false;
-    bool saving = false, previewPending = false, overwrite = false, convertUtf8 = false;
+    bool saving = false, previewPending = false, convertUtf8 = false;
     bool textCurrent = true, checkDue = false;
     bool fullCapture = false, localMutation = false;
     size_t liveLength = 0, keptPrefix = 0, keptSuffix = 0;
@@ -54,10 +57,10 @@ class Editor {
 #endif
     void dragScrollbar(POINT point);
     POINT sourceScroll{};
-    bool restoreScroll = false;
+    bool restoreScroll = false, revealSource = false;
     unsigned dpi = 96;
     uint64_t revision = 0, checkedRevision = UINT64_MAX;
-    std::wstring baselineText, cachedText, findQuery;
+    std::wstring baselineText, cachedText, findQuery, displayTitle;
     std::shared_ptr<const MatchIndex> searchResults;
     uint32_t activeSearch = UINT32_MAX;
     std::vector<int> searchMarkerRows;
@@ -74,18 +77,23 @@ class Editor {
     std::filesystem::path linkBase() const {
         return filePath.empty() ? recoveredBase : filePath;
     }
-    FileBaseline baseline;
+    std::shared_ptr<const FileBaseline> baseline = std::make_shared<FileBaseline>();
     std::vector<Diagnostic> diagnostics;
+    int warningRows = 1;
     std::shared_ptr<Document> rendered;
-    std::shared_ptr<Job> job;
+    std::shared_ptr<Job> job, validationJob;
+    void acceptAnalysis(DraftModel &model);
     std::shared_ptr<Auxiliary> auxiliary;
     std::shared_ptr<DraftRecovery> recovery;
-    std::shared_ptr<Auxiliary> recoveryJob;
-    std::vector<std::shared_ptr<DraftRecovery>> retiredRecovery;
+    std::shared_ptr<Auxiliary> recoveryJob, discoveryJob;
+    bool recoveryAvailable = false;
+    void discoverDrafts();
+    void refreshModes();
+    std::vector<std::weak_ptr<DraftRecovery>> retiredRecovery;
+    void retireRecovery();
     bool checkpointScheduled = false, recoveryErrorShown = false;
     std::vector<HeadingEntry> headings;
     std::vector<FencePoint> fences;
-    std::wstring fenceSource;
     size_t dirtyFrom = 0, changeFrom = SIZE_MAX;
     std::optional<FenceState> fenceAt(LONG lineStart);
     uint64_t outlineRevision = UINT64_MAX;
@@ -110,18 +118,20 @@ class Editor {
     LRESULT message(UINT, WPARAM, LPARAM);
     void layout();
     void changed();
+    void setSourceText(const std::wstring &text);
+    bool applySavedSource(const std::wstring &text);
     void captureText();
     void check(bool forPreview = false);
     void poll();
     void updateWarnings();
-    void startSave(bool readExpected = false);
+    void startSave(std::optional<FileBaseline> approved = {}, std::optional<SaveTarget> target = {});
     void replace(const TextEdit &edit);
     void insert(Insert kind, unsigned level = 0);
     void popup(bool overflow);
     unsigned trackMenu(HMENU menu, UINT flags, int x, int y);
     void measureMenu(MEASUREITEMSTRUCT &item) const;
     void drawMenu(const DRAWITEMSTRUCT &item) const;
-    void title();
+    void title(bool restore = false);
 
   public:
     enum class Leave { Allow, Cancel, Saving };
@@ -139,7 +149,9 @@ class Editor {
     void find();
     void prepareFind();
     std::shared_ptr<const std::wstring> findTextSnapshot();
-    uint64_t textRevision() const { return revision; }
+    uint64_t textRevision() const {
+        return revision;
+    }
     void setFindResults(std::shared_ptr<const MatchIndex> results, uint32_t active);
     void revealFind(uint32_t start, uint32_t length);
     void presentFind();
@@ -154,8 +166,16 @@ class Editor {
         return live && synchronized && checkedRevision == revision;
     }
     void sourceAtHeading(size_t index);
+    void sourceAt(size_t offset, size_t additionalLines = 0);
+    bool canToggleTask() const {
+        return ready && !saving && checkedRevision == revision && rendered && !rendered->tasks.empty();
+    }
+    void toggleTask(uint32_t sourceOffset);
     bool save(bool saveAs = false);
     Leave leave();
+    const std::wstring &headerTitle() const {
+        return displayTitle;
+    }
     bool modified() const;
     bool busy() const;
     FileStamp savedStamp() const {
@@ -186,7 +206,7 @@ class Editor {
     }
     void setVisible(bool visible);
 #ifdef VMD_TESTING
-    void verify();
+    void verify(const std::filesystem::path &testFolder);
 #endif
 };
 } // namespace vm

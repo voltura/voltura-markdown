@@ -13,7 +13,7 @@ Visit the [product website](https://markdown.voltura.se/) or open [Releases](htt
 | **`vmd.exe`** | Portable reader and editor. Download, keep in a suitable folder, and run. |
 | **`VolturaMarkdown-Setup-<version>-win-x64.exe`** | Per-user installation with a Start menu shortcut and Windows uninstall entry. |
 
-**1.3.9** includes self-signed, timestamped executables. GitHub's source archives do not contain a built app; download one of the executable assets above.
+The published Windows downloads are self-signed and timestamped. Choose an executable asset to run the app. GitHub’s source archives contain the code.
 
 Setup requires no administrator access. Its optional **Choose as default Markdown reader** checkbox opens Windows Default apps so you can make the final choice.
 
@@ -33,13 +33,15 @@ To update, close the reader and replace the portable executable, or run the newe
 
 - Formatted Markdown and selectable, read-only source.
 - Optional edit mode, new documents, live preview, validation warnings, Save, and Save As.
-- Live preview starts beside the source in wide edit windows; compact windows keep the source/preview toggle. Drag the dotted divider to resize Live panes. **View mode** returns to reading.
+- **Split** keeps Markdown and the preview together. Drag the dotted divider to resize the panes. Choose **Source**, **Preview** or **Read** to change views.
+- Filter headings with **Ctrl+Shift+O**. Return to your reading position with **Alt+Left** and follow keyboard-selected links with **F7**, then **Enter**.
+- Click a task in the preview to update its source. **Ctrl+Shift+D** shows source and selection statistics. **Ctrl+Shift+R** opens draft recovery.
 - Helpers for headings 1–6, bold/italic/underline, lists, tables, links, images/placeholders, and code blocks.
 - Find/Replace, a heading outline, smart list continuation, source/code highlighting, and table row/column editing.
 - Synchronized live-preview scrolling, clipboard/image-file drops into managed assets, and local crash-recovery drafts.
 - Export formatted HTML, print, or create a PDF with a Windows PDF printer.
 - Search, copy, zoom, smooth scrolling, and DPI-aware controls.
-- Copy complete code blocks with one click, with basic syntax coloring for common language labels and inline-code backgrounds.
+- Wrap, number or collapse code and copy the complete block in one click. Common language labels enable syntax coloring.
 - Light/dark themes, including menus, dialogs, file/print pickers, tooltips, scrollbars, Help, and About.
 - Tables, task lists, footnotes, alerts, Unicode, and local/HTTPS images.
 - HTML tables with merged cells, captions, nested tables and images; HTML image dimensions, light/dark pictures, subscripts, superscripts, and sharper SVG badges. Adjacent Markdown badges wrap together.
@@ -53,7 +55,7 @@ The portable reader needs no companion DLLs, browser engine, .NET, or Visual C++
 ## Documentation
 
 - [User guide](docs/USER-GUIDE.md) · [Supported formats and limits](docs/COMPATIBILITY.md)
-- [Release notes](docs/releases/1.3.9.md) · [Changelog](CHANGELOG.md)
+- [Release notes](docs/releases/1.4.0.md) · [Changelog](CHANGELOG.md)
 - [Folder and document map](docs/REPOSITORY.md) · [Architecture](docs/ARCHITECTURE.md)
 - [Build and verify](docs/BUILDING.md) · [Code style](docs/CODE-STYLE.md) · [Performance](PERFORMANCE.md)
 - [Local releases and signing](docs/RELEASING.md) · [Product website](docs/PAGES.md)

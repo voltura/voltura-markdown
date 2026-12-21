@@ -1,7 +1,8 @@
 #include "document.h"
+#include "file-stamp.h"
 #include "lexbor/dom/interfaces/character_data.h"
 #include "lexbor/html/html.h"
-#include "md4c.h"
+#include "parse-listener.h"
 extern "C" {
 #include "entity.h"
 }
@@ -10,10 +11,10 @@ extern "C" {
 #include <chrono>
 #endif
 #include <cwctype>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace vm {
@@ -63,7 +64,9 @@ std::wstring decode(std::string_view b, std::wstring *encoding) {
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, b.data(), (int)b.size(), nullptr, 0);
     if (n) {
         label(L"UTF-8");
-        return fromUtf8(b);
+        std::wstring result(n, 0);
+        MultiByteToWideChar(CP_UTF8, 0, b.data(), (int)b.size(), result.data(), n);
+        return result;
     }
     label(L"Windows ANSI fallback");
     n = MultiByteToWideChar(CP_ACP, 0, b.data(), (int)b.size(), nullptr, 0);
@@ -129,6 +132,7 @@ namespace {
 struct Parser {
     Document doc;
     bool sourceMap = false;
+    ParseListener *listener = nullptr;
     const char *input = nullptr;
     size_t bytePosition = 0;
     size_t inputSize = 0;
@@ -136,7 +140,7 @@ struct Parser {
     uint32_t sourceCursor = 0;
     uint32_t sourcePosition = 0;
     std::vector<std::pair<uint32_t, uint32_t>> sourceAnchors;
-    bool mappingHtml = false;
+    bool mappingHtml = false, sampled = false;
     struct HtmlSourceTags {
         std::vector<std::pair<size_t, size_t>> positions;
         size_t next = 0;
@@ -176,13 +180,27 @@ struct Parser {
     unsigned quote = 0, styles = 0;
     size_t headingContentStart = 0;
     size_t markdownHeading = SIZE_MAX, markdownHeadingContent = 0;
-    std::map<std::wstring, unsigned> headingIds;
+    std::unordered_map<std::wstring, unsigned> headingIds;
+    std::wstring_view storedLink() {
+        return link.empty() ? std::wstring_view{} : *doc.strings.insert(link).first;
+    }
     struct List {
         bool ordered;
         int64_t next;
         int step = 1;
+        bool first = true;
     };
     std::vector<List> lists;
+    std::vector<Alert> alerts;
+    uint32_t taskOffset = UINT32_MAX;
+    void marker(bool task = false, bool checked = false) {
+        if (lists.empty())
+            return;
+        auto &list = lists.back();
+        prefix = task           ? (checked ? L"☑  " : L"☐  ")
+                 : list.ordered ? std::to_wstring(list.next) + L".  "
+                                : L"•  ";
+    }
     struct Span {
         MD_SPANTYPE type;
         unsigned old;
@@ -231,6 +249,7 @@ struct Parser {
     };
     std::vector<HtmlTable> htmlTables;
     std::wstring link, prefix;
+    std::unique_ptr<wchar_t[]> conversionBuffer;
     uint64_t inlineGroup = 1;
     size_t markdownImages = 0;
     bool richTables = false;
@@ -251,12 +270,34 @@ struct Parser {
     }
     void start(Kind kind = Kind::Paragraph) {
         check();
+        if (!prefix.empty() && !lists.empty() && kind != Kind::Paragraph && kind != Kind::Heading) {
+            start();
+            finish();
+        }
         Block b;
         b.kind = kind;
         b.start = (uint32_t)doc.text.size();
         b.codeStart = b.start;
-        b.indent = (unsigned)lists.size();
-        b.quote = quote;
+        if (kind == Kind::Code)
+            b.ordinal = 1;
+        b.indent = (uint16_t)std::min<size_t>(lists.size(), UINT16_MAX);
+        b.quote = (uint16_t)std::min<unsigned>(quote, UINT16_MAX);
+        if (!alerts.empty())
+            b.alert = alerts.back();
+        if (!prefix.empty() && !lists.empty()) {
+            auto &list = lists.back();
+            b.listItem = true;
+            b.firstItem = std::exchange(list.first, false);
+            b.ordered = list.ordered;
+            if (list.ordered) {
+                b.ordinal = (int32_t)std::clamp<int64_t>(list.next, INT32_MIN, INT32_MAX);
+                list.next += list.step;
+            }
+            b.task = prefix.front() == L'☐' || prefix.front() == L'☑';
+            if (b.task && taskOffset != UINT32_MAX)
+                doc.tasks.push_back({b.start, taskOffset});
+            taskOffset = UINT32_MAX;
+        }
         b.level = (uint8_t)heading;
         b.align = (uint8_t)alignment;
         doc.blocks.push_back(std::move(b));
@@ -270,7 +311,7 @@ struct Parser {
             prefix.clear();
         }
         if (kind == Kind::Image && !link.empty())
-            block().runs.push_back({(uint32_t)doc.text.size(), 0, styles, link});
+            block().runs.push_back({(uint32_t)doc.text.size(), 0, styles, storedLink()});
         if (kind == Kind::Heading)
             headingContentStart = doc.text.size();
     }
@@ -287,8 +328,8 @@ struct Parser {
         }
         return child;
     }
-    std::shared_ptr<std::deque<Block>> cellContent(const Block &row, const Cell &cell, uint32_t length) {
-        auto content = std::make_shared<std::deque<Block>>();
+    std::shared_ptr<Blocks> cellContent(const Block &row, const Cell &cell, uint32_t length) {
+        auto content = std::make_shared<Blocks>();
         uint32_t at = cell.start, limit = cell.start + length;
         do {
             check();
@@ -334,7 +375,7 @@ struct Parser {
     void finishMarkdownCell() {
         if (markdownCell.promoted) {
             finish();
-            auto content = std::make_shared<std::deque<Block>>();
+            auto content = std::make_shared<Blocks>();
             for (size_t i = markdownCell.firstChild; i < doc.blocks.size(); ++i)
                 content->push_back(std::move(doc.blocks[i]));
             doc.blocks.erase(doc.blocks.begin() + markdownCell.firstChild, doc.blocks.end());
@@ -372,15 +413,35 @@ struct Parser {
                                 [](wchar_t c) { return iswpunct(c) && c != L'-' && c != L'_'; }),
                  id.end());
         std::replace_if(id.begin(), id.end(), htmlSpace, L'-');
-        auto base = id;
-        auto &next = headingIds[base];
-        if (next) {
+        // A counter for each literal heading covers every generated suffix
+        // below it. A literal "title-1" can itself collide with such a suffix.
+        auto [entry, fresh] = headingIds.try_emplace(id, 1);
+        bool generated = false;
+        if (fresh) {
+            auto dash = id.rfind(L'-');
+            if (dash != id.npos && dash + 1 < id.size() && id[dash + 1] != '0' && id.size() - dash <= 11) {
+                uint64_t suffix = 0;
+                for (auto c : std::wstring_view(id).substr(dash + 1)) {
+                    if (c < '0' || c > '9') {
+                        suffix = 0;
+                        break;
+                    }
+                    suffix = suffix * 10 + c - '0';
+                }
+                if (suffix) {
+                    auto parent = headingIds.find(id.substr(0, dash));
+                    generated = parent != headingIds.end() && suffix < parent->second;
+                }
+            }
+        }
+        if (!fresh || generated) {
+            id.reserve(id.size() + 11);
             do {
-                id = base + L"-" + std::to_wstring(next++);
+                id.resize(entry->first.size());
+                id += L'-';
+                id += std::to_wstring(entry->second++);
             } while (headingIds.contains(id));
-            headingIds.emplace(id, 1);
-        } else
-            next = 1;
+        }
         target.anchor = std::make_unique<std::wstring>(std::move(id));
     }
     void finish() {
@@ -402,8 +463,9 @@ struct Parser {
         doc.text.push_back(L'\n');
         current = -1;
     }
-    void append(std::wstring_view s) {
+    void append(std::wstring_view s, bool directSource = false) {
         check();
+        const size_t inputLength = s.size();
         while (!s.empty()) {
             block();
             auto index = current;
@@ -415,16 +477,28 @@ struct Parser {
                 Block copy;
                 copy.kind = doc.blocks[index].kind;
                 copy.indent = doc.blocks[index].indent;
-                copy.quote = quote;
+                copy.quote = doc.blocks[index].quote;
+                copy.alert = doc.blocks[index].alert;
+                copy.ordered = doc.blocks[index].ordered;
                 copy.level = (uint8_t)heading;
                 copy.align = doc.blocks[index].align;
                 copy.continuation = true;
                 copy.codeStart = doc.blocks[index].codeStart;
-                if (doc.blocks[index].language)
-                    copy.language = std::make_unique<std::wstring>(*doc.blocks[index].language);
+                copy.language = doc.blocks[index].language;
+                if (copy.kind == Kind::Code)
+                    copy.ordinal = doc.blocks[index].ordinal +
+                                   (int32_t)std::count(doc.text.begin() + doc.blocks[index].start,
+                                                       doc.text.end(), L'\n');
                 doc.blocks[index].length = (uint32_t)used;
                 current = -1;
                 copy.start = (uint32_t)doc.text.size();
+                if (sourceMap) {
+                    // A long block can cross many editor lines. Retain the
+                    // location of this piece, including a split in one token.
+                    currentLocated = directSource;
+                    auto offset = sourcePosition + (directSource ? (uint32_t)(inputLength - s.size()) : 0u);
+                    sourceAnchors.emplace_back(copy.start, offset);
+                }
                 doc.blocks.push_back(std::move(copy));
                 current = (int)doc.blocks.size() - 1;
                 used = 0;
@@ -437,12 +511,13 @@ struct Parser {
             if (!n)
                 n = 1;
             uint32_t at = (uint32_t)doc.text.size();
-            unsigned st = styles | (inCode ? Mono : 0);
+            // The code block itself already selects a monospaced font.
+            unsigned st = styles | (inCode && b.kind != Kind::Code ? Mono : 0);
             if (!separateRun && !b.runs.empty() && b.runs.back().start + b.runs.back().length == at &&
                 b.runs.back().style == st && b.runs.back().link == link)
                 b.runs.back().length += (uint32_t)n;
             else if (st || !link.empty())
-                b.runs.push_back({at, (uint32_t)n, st, link});
+                b.runs.push_back({at, (uint32_t)n, st, storedLink()});
             separateRun = false;
             doc.text.append(s.substr(0, n));
             s.remove_prefix(n);
@@ -457,20 +532,25 @@ struct Parser {
             ++quote;
             break;
         case MD_BLOCK_UL:
+            if (!prefix.empty())
+                start();
             finish();
             lists.push_back({false, 0});
             break;
         case MD_BLOCK_OL:
+            if (!prefix.empty())
+                start();
             finish();
             lists.push_back({true, ((MD_BLOCK_OL_DETAIL *)d)->start});
             break;
         case MD_BLOCK_LI: {
             finish();
             auto li = (MD_BLOCK_LI_DETAIL *)d;
-            prefix = li->is_task ? (li->task_mark == L' ' ? L"☐  " : L"☑  ")
-                                 : (!lists.empty() && lists.back().ordered
-                                        ? std::to_wstring(lists.back().next++) + L".  "
-                                        : L"•  ");
+            if (sourceMap && li->is_task && li->task_mark_offset < inputSize) {
+                locate(input + li->task_mark_offset);
+                taskOffset = sourcePosition;
+            }
+            marker(li->is_task, li->task_mark != ' ');
             break;
         }
         case MD_BLOCK_H:
@@ -486,7 +566,7 @@ struct Parser {
             start(Kind::Code);
             auto language = attr(((MD_BLOCK_CODE_DETAIL *)d)->lang);
             if (!language.empty())
-                block().language = std::make_unique<std::wstring>(std::move(language));
+                block().language = &*doc.strings.insert(std::move(language)).first;
             break;
         }
         case MD_BLOCK_HR:
@@ -503,9 +583,15 @@ struct Parser {
             // Start lazily when text arrives. An image can be the first inline;
             // eagerly creating a paragraph leaves an empty, full-height block.
             break;
-        case MD_BLOCK_TABLE:
+        case MD_BLOCK_TABLE: {
             finish();
+            auto columns = ((MD_BLOCK_TABLE_DETAIL *)d)->col_count;
+            auto &grid = doc.markdownGrids.emplace_back();
+            grid.start = (uint32_t)doc.text.size();
+            if (columns <= 256)
+                grid.widths.resize(columns);
             break;
+        }
         case MD_BLOCK_TR:
             finish();
             start(Kind::Table);
@@ -532,15 +618,25 @@ struct Parser {
             block().anchor = std::make_unique<std::wstring>(L"fn-" + std::to_wstring(def->id));
             break;
         }
-        case MD_BLOCK_ADMONITION:
+        case MD_BLOCK_ADMONITION: {
             finish();
             ++quote;
+            auto type = attr(((MD_BLOCK_ADMONITION_DETAIL *)d)->type);
+            alerts.push_back(type == L"tip"         ? Alert::Tip
+                             : type == L"important" ? Alert::Important
+                             : type == L"warning"   ? Alert::Warning
+                             : type == L"caution"   ? Alert::Caution
+                                                    : Alert::Note);
             start();
+            block().alertTitle = true;
             styles |= Bold;
-            append(attr(((MD_BLOCK_ADMONITION_DETAIL *)d)->type));
+            if (!type.empty())
+                type.front() = (wchar_t)towupper(type.front());
+            append(type);
             styles &= ~Bold;
             finish();
             break;
+        }
         default:
             break;
         }
@@ -560,8 +656,11 @@ struct Parser {
                 lists.pop_back();
             break;
         case MD_BLOCK_LI:
+            if (!prefix.empty())
+                start();
             finish();
             prefix.clear();
+            taskOffset = UINT32_MAX;
             break;
         case MD_BLOCK_H: {
             finish();
@@ -588,6 +687,29 @@ struct Parser {
         case MD_BLOCK_TR:
             if (current >= 0) {
                 auto &row = block();
+                // One bounded sample sets consistent widths for all rows, even
+                // when navigation jumps beyond the visible header.
+                auto &grid = doc.markdownGrids.back();
+                if (grid.samples < 48 && grid.widths.size() == row.cells.size()) {
+                    ++grid.samples;
+                    for (size_t i = 0; i < row.cells.size(); ++i) {
+                        auto &hint = grid.widths[i];
+                        auto &cell = row.cells[i];
+                        auto value =
+                            std::wstring_view(doc.text).substr(cell.start, std::min(cell.length, 64u));
+                        float extent = 0, longest = 0, word = 0;
+                        for (auto c : value) {
+                            float width = c >= 0x2e80 ? 15.f : c == L' ' ? 4.5f : 8.6f;
+                            extent += width;
+                            word = iswspace(c) ? 0 : word + width;
+                            longest = std::max(longest, word);
+                        }
+                        if (cell.content)
+                            extent = std::max(120.f, extent);
+                        hint.minimum = std::max(hint.minimum, std::min(135.f, 24 + longest));
+                        hint.preferred = std::max(hint.preferred, std::min(360.f, 24 + extent));
+                    }
+                }
                 if (std::any_of(row.cells.begin(), row.cells.end(),
                                 [](const Cell &cell) { return cell.content != nullptr; }))
                     for (auto &cell : row.cells)
@@ -610,6 +732,8 @@ struct Parser {
         }
         case MD_BLOCK_ADMONITION:
             finish();
+            if (!alerts.empty())
+                alerts.pop_back();
             if (quote)
                 --quote;
             break;
@@ -985,7 +1109,7 @@ struct Parser {
         merged.table = std::move(model);
         merged.start = UINT32_MAX;
         uint32_t end = 0;
-        std::deque<Block> other;
+        Blocks other;
         for (size_t i = first; i < doc.blocks.size(); ++i) {
             auto &row = doc.blocks[i];
             if (row.kind != Kind::Table) {
@@ -997,6 +1121,7 @@ struct Parser {
             }
             merged.indent = row.indent;
             merged.quote = row.quote;
+            merged.alert = row.alert;
             merged.align = row.align;
             merged.start = std::min(merged.start, row.start);
             end = std::max(end, row.start + row.length);
@@ -1007,7 +1132,7 @@ struct Parser {
         }
         doc.blocks.erase(doc.blocks.begin() + first, doc.blocks.end());
         if (!other.empty())
-            merged.table->captions = std::make_shared<std::deque<Block>>(std::move(other));
+            merged.table->captions = std::make_shared<Blocks>(std::move(other));
         std::sort(merged.runs.begin(), merged.runs.end(),
                   [](const Run &a, const Run &b) { return a.start < b.start; });
         merged.length = end - merged.start;
@@ -1057,6 +1182,7 @@ struct Parser {
             band.kind = Kind::Table;
             band.indent = merged.indent;
             band.quote = merged.quote;
+            band.alert = merged.alert;
             band.align = merged.align;
             band.start = begin ? merged.cells[begin].start : merged.start;
             uint32_t endText =
@@ -1245,10 +1371,7 @@ struct Parser {
                 if (!value.empty() && tail != value.c_str() && parsed >= INT32_MIN && parsed <= INT32_MAX)
                     lists.back().next = parsed;
             }
-            prefix =
-                !lists.empty() && lists.back().ordered ? std::to_wstring(lists.back().next) + L".  " : L"•  ";
-            if (!lists.empty() && lists.back().ordered)
-                lists.back().next += lists.back().step;
+            marker();
             start();
         } else if (tag == L"summary") {
             styles |= Bold;
@@ -1400,11 +1523,36 @@ struct Parser {
                     image.lightUrl = pictures.back().light;
                     image.darkUrl = pictures.back().dark;
                 }
-                finish();
-                start(Kind::Image);
-                block().image = std::make_unique<ImageReference>(std::move(image));
-                append(attribute(token, L"alt"));
-                finish();
+                auto alt = attribute(token, L"alt");
+                // Limit inline layout to author-sized icons. A bounded, indivisible
+                // alt span stays searchable and serves as fallback while loading.
+                bool small = image.height && image.height <= 24 && image.width && image.width <= 160;
+                bool prose = current >= 0 ? block().kind == Kind::Paragraph || block().kind == Kind::Heading
+                                          : !inHtml || !prefix.empty();
+                if (small && prose && alt.size() <= 256 && !inCode &&
+                    (current < 0 || !block().image || !block().image->icons ||
+                     block().image->icons->size() < 64) &&
+                    (current < 0 ? prefix.size() : doc.text.size() - block().start) +
+                            std::max<size_t>(1, alt.size()) <=
+                        8192) {
+                    auto &parent = block();
+                    if (!parent.image)
+                        parent.image = std::make_unique<ImageReference>();
+                    if (!parent.image->icons)
+                        parent.image->icons = std::make_unique<Blocks>();
+                    auto &icon = parent.image->icons->emplace_back();
+                    icon.kind = Kind::Image;
+                    icon.image = std::make_unique<ImageReference>(std::move(image));
+                    icon.start = (uint32_t)doc.text.size();
+                    append(alt.empty() ? std::wstring_view(L"\ufffc") : std::wstring_view(alt));
+                    icon.length = (uint32_t)doc.text.size() - icon.start;
+                } else {
+                    finish();
+                    start(Kind::Image);
+                    block().image = std::make_unique<ImageReference>(std::move(image));
+                    append(alt);
+                    finish();
+                }
             } else if (tag == L"colgroup" || tag == L"col") {
                 if (!htmlTables.empty()) {
                     auto &table = htmlTables.back();
@@ -1549,7 +1697,7 @@ struct Parser {
                     finish();
                     auto context = htmlCells.back();
                     htmlCells.pop_back();
-                    auto content = std::make_shared<std::deque<Block>>();
+                    auto content = std::make_shared<Blocks>();
                     for (size_t child = context.firstChild; child < doc.blocks.size(); ++child)
                         content->push_back(std::move(doc.blocks[child]));
                     doc.blocks.erase(doc.blocks.begin() + context.firstChild, doc.blocks.end());
@@ -1568,8 +1716,20 @@ struct Parser {
         }
     }
     void text(MD_TEXTTYPE t, const char *p, unsigned n) {
+        // MSVC's deque allocates one node per large Block. Reserve contiguous
+        // storage based on the observed density once enough input has arrived.
+        if (!sampled && doc.blocks.size() >= 512 && (uintptr_t)p > (uintptr_t)input &&
+            (uintptr_t)p <= (uintptr_t)input + inputSize) {
+            sampled = true;
+            auto estimate = doc.blocks.size() * inputSize / (size_t)(p - input);
+            auto reserve = std::min<size_t>(estimate + estimate / 16, 512 * 1024 * 1024 / sizeof(Block));
+            if (reserve > doc.blocks.capacity())
+                doc.blocks.reserve(reserve);
+        }
         locate(p);
-        if (sourceMap && (uintptr_t)p >= (uintptr_t)input && (uintptr_t)p + n <= (uintptr_t)input + inputSize)
+        bool original =
+            sourceMap && (uintptr_t)p >= (uintptr_t)input && (uintptr_t)p + n <= (uintptr_t)input + inputSize;
+        if (original)
             textEnd = std::max(textEnd, (size_t)(p - input) + n);
         if (t == MD_TEXT_NULLCHAR) {
             append(L"�");
@@ -1583,6 +1743,45 @@ struct Parser {
         }
         if (t == MD_TEXT_SOFTBR) {
             append(L" ");
+            return;
+        }
+        // Short spans stay on the stack. Decode unbroken lines in bounded
+        // chunks so even a multi-megabyte line never needs a second full copy.
+        if (t == MD_TEXT_NORMAL || t == MD_TEXT_CODE) {
+            constexpr unsigned capacity = 8192;
+            wchar_t local[256];
+            wchar_t *buffer = local;
+            if (n > std::size(local)) {
+                if (!conversionBuffer)
+                    conversionBuffer = std::make_unique_for_overwrite<wchar_t[]>(capacity);
+                buffer = conversionBuffer.get();
+            }
+            bool space = current >= 0 && !doc.text.empty() && doc.text.back() == L' ';
+            while (n) {
+                unsigned bytes = std::min(n, capacity);
+                if (bytes < n)
+                    while (bytes && ((unsigned char)p[bytes] & 0xc0) == 0x80)
+                        --bytes;
+                int chars = bytes ? MultiByteToWideChar(CP_UTF8, 0, p, (int)bytes, buffer, (int)bytes) : 0;
+                if (!chars)
+                    throw std::runtime_error("Could not decode Markdown text.");
+                int used = chars;
+                if (t == MD_TEXT_NORMAL) {
+                    used = 0;
+                    for (int i = 0; i < chars; ++i) {
+                        auto c = buffer[i];
+                        bool ws = c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'\f';
+                        if (!ws || !space)
+                            buffer[used++] = ws ? L' ' : c;
+                        space = ws;
+                    }
+                }
+                append({buffer, (size_t)used}, original && chars == used);
+                n -= bytes;
+                p += bytes;
+                if (n && original)
+                    locate(p);
+            }
             return;
         }
         auto s = fromUtf8({p, n});
@@ -1600,20 +1799,6 @@ struct Parser {
                 htmlBuffer += s;
             } else
                 html(s);
-        } else if (t == MD_TEXT_NORMAL) {
-            std::wstring collapsed;
-            collapsed.reserve(s.size());
-            bool space = current >= 0 && !doc.text.empty() && doc.text.back() == L' ';
-            for (wchar_t c : s) {
-                bool ws = c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'\f';
-                if (ws) {
-                    if (!space)
-                        collapsed.push_back(L' ');
-                } else
-                    collapsed.push_back(c);
-                space = ws;
-            }
-            append(collapsed);
         } else
             append(s);
     }
@@ -1630,36 +1815,67 @@ struct Parser {
     }
 };
 } // namespace
-Document parse(std::wstring source, const std::atomic_bool *cancel, unsigned flags, bool sourceMap) {
+static Document parseSource(std::shared_ptr<const std::wstring> source, const std::atomic_bool *cancel,
+                            unsigned flags, bool sourceMap, ParseListener *listener,
+                            std::string_view original) {
 #ifdef VMD_TESTING
     auto begin = std::chrono::steady_clock::now();
 #endif
-    if (source.size() > 500000000)
+    if (source->size() > 500000000)
         throw std::runtime_error("Document exceeds the 500 million character safety limit.");
     Parser p{};
     p.cancel = cancel;
-    p.doc.source = std::move(source);
-    p.doc.text.reserve(p.doc.source.size());
-    auto utf8 = toUtf8(p.doc.source);
+    p.doc.sourceBuffer = std::move(source);
+    p.doc.text.reserve(p.doc.source().size());
+    p.listener = listener;
+    std::string buffer;
+    // A validated UTF-8 file can be passed straight to MD4C. Editor snapshots
+    // and converted encodings still use the normalized UTF-16 representation.
+    std::string_view utf8 = original;
+    if (listener || utf8.empty()) {
+        auto &storage = listener ? listener->bytes : buffer;
+        storage = toUtf8(p.doc.source());
+        utf8 = storage;
+    }
     p.sourceMap = sourceMap;
-    p.input = utf8.c_str();
+    p.input = utf8.data();
     p.inputSize = utf8.size();
     MD_PARSER parser{};
     parser.flags = flags == 0xffffffff ? MD_DIALECT_GITHUB : flags;
     parser.enter_block = [](MD_BLOCKTYPE t, void *d, void *u) {
-        return Parser::guarded(u, [&](Parser &p) { p.enter(t, d); });
+        return Parser::guarded(u, [&](Parser &p) {
+            if (p.listener)
+                p.listener->enter(t, d);
+            p.enter(t, d);
+        });
     };
     parser.leave_block = [](MD_BLOCKTYPE t, void *d, void *u) {
-        return Parser::guarded(u, [&](Parser &p) { p.leave(t, d); });
+        return Parser::guarded(u, [&](Parser &p) {
+            if (p.listener)
+                p.listener->leave(t);
+            p.leave(t, d);
+        });
     };
     parser.enter_span = [](MD_SPANTYPE t, void *d, void *u) {
-        return Parser::guarded(u, [&](Parser &p) { p.spanEnter(t, d); });
+        return Parser::guarded(u, [&](Parser &p) {
+            if (p.listener)
+                p.listener->spanEnter(t, d);
+            p.spanEnter(t, d);
+        });
     };
     parser.leave_span = [](MD_SPANTYPE t, void *, void *u) {
-        return Parser::guarded(u, [&](Parser &p) { p.spanLeave(t); });
+        return Parser::guarded(u, [&](Parser &p) {
+            if (p.listener)
+                p.listener->spanLeave(t);
+            p.spanLeave(t);
+        });
     };
     parser.text = [](MD_TEXTTYPE t, const MD_CHAR *s, MD_SIZE n, void *u) {
-        return Parser::guarded(u, [&](Parser &p) { p.text(t, s, n); });
+        return Parser::guarded(u, [&](Parser &p) {
+            if (p.listener)
+                p.listener->text(t, s, n);
+            p.text(t, s, n);
+        });
     };
     int status = md_parse(utf8.data(), (MD_SIZE)utf8.size(), &parser, &p);
     if (p.error)
@@ -1670,8 +1886,11 @@ Document parse(std::wstring source, const std::atomic_bool *cancel, unsigned fla
     // Soft line breaks between images are spaces in one Markdown paragraph.
     // Retain each image's offsets and link while sharing a wrapping layout.
     if (p.markdownImages > 1) {
-        std::deque<Block> grouped;
+        // Compact in place. Two icons in a book should never double the working set.
+        size_t written = 0;
         for (size_t i = 0; i < p.doc.blocks.size();) {
+            if (!(i & 1023))
+                p.check();
             auto &first = p.doc.blocks[i];
             size_t end = i + 1;
             if (first.image && first.image->inlineGroup) {
@@ -1692,7 +1911,9 @@ Document parse(std::wstring source, const std::atomic_bool *cancel, unsigned fla
                 }
             }
             if (end == i + 1) {
-                grouped.push_back(std::move(first));
+                if (written != i)
+                    p.doc.blocks[written] = std::move(first);
+                ++written;
                 ++i;
                 continue;
             }
@@ -1700,11 +1921,12 @@ Document parse(std::wstring source, const std::atomic_bool *cancel, unsigned fla
             row.start = first.start;
             row.indent = first.indent;
             row.quote = first.quote;
+            row.alert = first.alert;
             row.align = first.align;
             auto &last = p.doc.blocks[end - 1];
             row.length = last.start + last.length - row.start;
             row.image = std::make_unique<ImageReference>();
-            row.image->inlineImages = std::make_unique<std::deque<Block>>();
+            row.image->inlineImages = std::make_unique<Blocks>();
             for (; i < end; ++i) {
                 auto &child = p.doc.blocks[i];
                 if (!child.image)
@@ -1712,15 +1934,15 @@ Document parse(std::wstring source, const std::atomic_bool *cancel, unsigned fla
                 row.runs.insert(row.runs.end(), child.runs.begin(), child.runs.end());
                 row.image->inlineImages->push_back(std::move(child));
             }
-            grouped.push_back(std::move(row));
+            p.doc.blocks[written++] = std::move(row);
         }
-        p.doc.blocks = std::move(grouped);
+        p.doc.blocks.resize(written);
     }
     // Rich tables cannot split cell text independently of their native children.
     // Degrade oversized bands to those children in source order, preserving
     // images, links and formatting while keeping viewport layout work bounded.
-    auto boundRichTables = [&](auto &&self, std::deque<Block> &blocks) -> void {
-        std::deque<Block> bounded;
+    auto boundRichTables = [&](auto &&self, Blocks &blocks) -> void {
+        Blocks bounded;
         for (auto &b : blocks) {
             p.check();
             size_t children = 0;
@@ -1734,8 +1956,14 @@ Document parse(std::wstring source, const std::atomic_bool *cancel, unsigned fla
                 children += b.table->captions->size();
             }
             if (!children || (b.length <= 8192 && children <= 256 && b.cells.size() <= 256)) {
-                bounded.push_back(std::move(b));
+                if (!bounded.empty())
+                    bounded.push_back(std::move(b));
                 continue;
+            }
+            // Only allocate a replacement array when a row actually expands.
+            if (bounded.empty()) {
+                bounded.reserve(blocks.size() + children);
+                std::move(blocks.data(), &b, std::back_inserter(bounded));
             }
             std::vector<Block> content;
             if (b.table && b.table->captions)
@@ -1750,19 +1978,22 @@ Document parse(std::wstring source, const std::atomic_bool *cancel, unsigned fla
             for (auto &child : content)
                 bounded.push_back(std::move(child));
         }
-        blocks = std::move(bounded);
+        if (!bounded.empty())
+            blocks = std::move(bounded);
     };
     if (p.richTables)
         boundRichTables(boundRichTables, p.doc.blocks);
     // Turn exceptionally tall table cells into bounded continuation rows. Keep
     // text/runs in the original logical order so selection and copying stay exact.
-    bool needsSplit = std::any_of(p.doc.blocks.begin(), p.doc.blocks.end(), [](const Block &b) {
-        return (!b.table && b.cells.size() > 256) ||
-               std::any_of(b.cells.begin(), b.cells.end(),
-                           [](const Cell &c) { return !c.content && c.length > 8192; });
-    });
+    bool needsSplit = (p.richTables || !p.doc.markdownGrids.empty()) &&
+                      std::any_of(p.doc.blocks.begin(), p.doc.blocks.end(), [](const Block &b) {
+                          return (!b.table && b.cells.size() > 256) ||
+                                 std::any_of(b.cells.begin(), b.cells.end(),
+                                             [](const Cell &c) { return !c.content && c.length > 8192; });
+                      });
     if (needsSplit) {
-        std::deque<Block> bounded;
+        Blocks bounded;
+        bounded.reserve(p.doc.blocks.size() + 16);
         for (auto &b : p.doc.blocks) {
             if (!b.table && b.cells.size() > 256) {
                 uint32_t position = b.start, limit = b.start + b.length;
@@ -1778,6 +2009,7 @@ Document parse(std::wstring source, const std::atomic_bool *cancel, unsigned fla
                     paragraph.length = end - position;
                     paragraph.indent = b.indent;
                     paragraph.quote = b.quote;
+                    paragraph.alert = b.alert;
                     paragraph.header = b.header;
                     paragraph.continuation = position != b.start;
                     for (const auto &run : b.runs) {
@@ -1808,8 +2040,10 @@ Document parse(std::wstring source, const std::atomic_bool *cancel, unsigned fla
                 Block row;
                 row.kind = Kind::Table;
                 row.header = b.header;
+                row.markdownTable = b.markdownTable;
                 row.indent = b.indent;
                 row.quote = b.quote;
+                row.alert = b.alert;
                 row.continuation = part != 0;
                 row.start = UINT32_MAX;
                 uint32_t end = 0;
@@ -1859,57 +2093,57 @@ Document parse(std::wstring source, const std::atomic_bool *cancel, unsigned fla
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
 #endif
     if (sourceMap) {
-        p.doc.sourceMapLength = (uint32_t)p.doc.source.size();
-        std::stable_sort(p.sourceAnchors.begin(), p.sourceAnchors.end(),
-                         [](const auto &a, const auto &b) { return a.first < b.first; });
+        p.doc.sourceMapLength = (uint32_t)p.doc.source().size();
+        auto earlier = [](const auto &a, const auto &b) { return a.first < b.first; };
+        if (!std::is_sorted(p.sourceAnchors.begin(), p.sourceAnchors.end(), earlier))
+            std::stable_sort(p.sourceAnchors.begin(), p.sourceAnchors.end(), earlier);
         uint32_t previous = 0;
-        std::vector<uint32_t> lines{0};
-        for (size_t i = 0; i < p.doc.source.size(); ++i)
-            if (p.doc.source[i] == L'\n')
-                lines.push_back((uint32_t)i + 1);
+        p.doc.sourceStarts.reserve(p.doc.blocks.size());
+        auto found = p.sourceAnchors.begin();
+        uint32_t lineStart = 0, scanned = 0;
         for (const auto &b : p.doc.blocks) {
-            auto found = std::upper_bound(p.sourceAnchors.begin(), p.sourceAnchors.end(), b.start,
-                                          [](uint32_t at, const auto &a) { return at < a.first; });
+            p.check();
+            while (found != p.sourceAnchors.end() && found->first <= b.start)
+                ++found;
             if (found != p.sourceAnchors.begin())
                 previous = std::max(previous, std::prev(found)->second);
-            auto line = std::upper_bound(lines.begin(), lines.end(), previous);
-            p.doc.sourceStarts.push_back(*std::prev(line));
+            while (scanned < previous && scanned < p.doc.source().size()) {
+                if (p.doc.source()[scanned++] == L'\n')
+                    lineStart = scanned;
+            }
+            auto offset = b.continuation && (b.kind == Kind::Code || b.kind == Kind::Paragraph)
+                              ? std::min(previous, p.doc.sourceMapLength)
+                              : lineStart;
+            if (!p.doc.sourceStarts.empty())
+                offset = std::max(offset, p.doc.sourceStarts.back());
+            p.doc.sourceStarts.push_back(offset);
         }
     }
     return std::move(p.doc);
 }
-Document loadSource(const std::filesystem::path &path, const std::atomic_bool *cancel) {
+Document parse(std::wstring source, const std::atomic_bool *cancel, unsigned flags, bool sourceMap,
+               ParseListener *listener) {
+    return parseSource(std::make_shared<const std::wstring>(std::move(source)), cancel, flags, sourceMap,
+                       listener, {});
+}
+static Document readSource(const std::filesystem::path &path, const std::atomic_bool *cancel,
+                           FileStamp *stamp, std::string *original) {
     if (cancel && cancel->load())
         throw std::runtime_error("Cancelled");
 #ifdef VMD_TESTING
     auto begin = std::chrono::steady_clock::now();
 #endif
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f)
-        throw std::runtime_error("The file could not be opened.");
-    auto size = f.tellg();
-    if (size < 0 || size > 1000000000)
-        throw std::runtime_error("The file is too large (1 GB byte limit).");
-    if (cancel && cancel->load())
-        throw std::runtime_error("Cancelled");
-    std::string bytes((size_t)size, 0);
-    f.seekg(0);
-    size_t at = 0;
-    while (at < bytes.size()) {
-        if (cancel && cancel->load())
-            throw std::runtime_error("Cancelled");
-        auto n = std::min<size_t>(1024 * 1024, bytes.size() - at);
-        if (!f.read(bytes.data() + at, n))
-            throw std::runtime_error("The file changed or could not be read completely.");
-        at += n;
-    }
+    FileStamp local;
+    auto bytes = readFileBytes(path, stamp ? *stamp : local, cancel);
     if (cancel && cancel->load())
         throw std::runtime_error("Cancelled");
     Document doc;
-    doc.source = decode(bytes, &doc.encoding);
+    doc.sourceBuffer = std::make_shared<const std::wstring>(decode(bytes, &doc.encoding));
+    if (original && doc.encoding == L"UTF-8" && !bytes.starts_with("\xef\xbb\xbf"))
+        *original = std::move(bytes);
     if (cancel && cancel->load())
         throw std::runtime_error("Cancelled");
-    if (doc.source.size() > 500000000)
+    if (doc.source().size() > 500000000)
         throw std::runtime_error("Document exceeds the 500 million character safety limit.");
     doc.path = path;
 #ifdef VMD_TESTING
@@ -1917,9 +2151,13 @@ Document loadSource(const std::filesystem::path &path, const std::atomic_bool *c
 #endif
     return doc;
 }
-Document load(const std::filesystem::path &path, const std::atomic_bool *cancel) {
-    auto source = loadSource(path, cancel);
-    auto doc = parse(std::move(source.source), cancel);
+Document loadSource(const std::filesystem::path &path, const std::atomic_bool *cancel, FileStamp *stamp) {
+    return readSource(path, cancel, stamp, nullptr);
+}
+Document load(const std::filesystem::path &path, const std::atomic_bool *cancel, FileStamp *stamp) {
+    std::string original;
+    auto source = readSource(path, cancel, stamp, &original);
+    auto doc = parseSource(std::move(source.sourceBuffer), cancel, 0xffffffff, false, nullptr, original);
     doc.path = std::move(source.path);
     doc.encoding = std::move(source.encoding);
 #ifdef VMD_TESTING
@@ -1927,7 +2165,7 @@ Document load(const std::filesystem::path &path, const std::atomic_bool *cancel)
 #endif
     return doc;
 }
-size_t blockAtPosition(const std::deque<Block> &blocks, uint32_t position) {
+size_t blockAtPosition(const Blocks &blocks, uint32_t position) {
     auto after = std::upper_bound(blocks.begin(), blocks.end(), position,
                                   [](uint32_t at, const Block &block) { return at < block.start; });
     size_t candidate = after == blocks.begin() ? 0 : (size_t)(after - blocks.begin() - 1);
@@ -1944,15 +2182,16 @@ size_t blockAtPosition(const std::deque<Block> &blocks, uint32_t position) {
     }
     return candidate;
 }
-std::deque<Block> sourceBlocks(std::wstring_view s) {
-    std::deque<Block> blocks;
+Blocks sourceBlocks(std::wstring_view s) {
+    Blocks blocks;
     size_t at = 0;
     while (at < s.size()) {
         size_t end = std::min(s.size(), at + 8192);
         if (end < s.size()) {
-            auto lf = s.rfind(L'\n', end - 1);
-            if (lf != s.npos && lf >= at)
-                end = lf + 1;
+            // Search this chunk only. An unbroken source line must stay linear.
+            auto lf = s.substr(at, end - at).rfind(L'\n');
+            if (lf != s.npos)
+                end = at + lf + 1;
             else if (s[end - 1] >= 0xd800 && s[end - 1] <= 0xdbff)
                 --end;
         }

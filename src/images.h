@@ -1,12 +1,7 @@
 #pragma once
 #include <atomic>
-#include <condition_variable>
-#include <deque>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
-#include <unordered_map>
 #include <vector>
 #include <windows.h>
 #ifdef VMD_TESTING
@@ -23,30 +18,13 @@ struct Image {
 // Explicit export jobs reuse the reader's bounded decoders, off the UI thread.
 Image imageForExport(const std::wstring &url, const std::wstring &base, const std::atomic_bool &cancel);
 class Images {
-    HWND window;
-    std::mutex mutex;
-    std::condition_variable cv;
-    std::atomic_bool stopping = false;
-    struct Job {
-        std::wstring key;
-        std::shared_ptr<Image> pending;
-        std::shared_ptr<std::atomic_bool> cancel;
-        std::shared_ptr<const std::vector<unsigned char>> svgSource;
-        float rasterScale = 1;
-        // A raster job must not evict the base that future layouts look up by URL.
-        std::shared_ptr<Image> base;
-    };
-    std::shared_ptr<std::atomic_bool> generationCancel = std::make_shared<std::atomic_bool>(false);
-    std::deque<Job> jobs;
-    std::unordered_map<std::wstring, std::shared_ptr<Image>> cache;
-    std::vector<std::thread> workers;
-    void run();
-#ifdef VMD_TESTING
-    std::function<Image(const std::wstring &, const std::atomic_bool &)> testLoader;
-#endif
+    struct State;
+    std::shared_ptr<State> state;
 
   public:
     explicit Images(HWND hwnd);
+    Images(const Images &) = delete;
+    Images &operator=(const Images &) = delete;
 #ifdef VMD_TESTING
     Images(HWND hwnd, std::function<Image(const std::wstring &, const std::atomic_bool &)> loader);
 #endif

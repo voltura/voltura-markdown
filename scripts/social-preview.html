@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Voltura Markdown sharing artwork</title>
+  <link rel="stylesheet" href="../site/styles.css">
+  <style>
+    body { height: 100vh; display: grid; align-items: center; grid-template-columns: 1fr 622px; padding: 0 46px; overflow: hidden; }
+    .brand { gap: 12px; font-size: 34px; letter-spacing: -.025em; }
+    .brand img { width: 63px; margin-left: -9px; }
+    h1 { font-size: 76px; letter-spacing: -.038em; margin: 35px 0 20px; }
+    .lead { max-width: 430px; font-size: 30px; text-wrap: balance; }
+    .address { margin-top: 30px; font-weight: 600; font-size: 23px; color: var(--accent); }
+    .wave { height: 50%; bottom: -2%; left: -4%; width: 108%; }
+    .wave::before, .wave::after { animation: none; }
+    .window { box-shadow: var(--shadow); }
+  </style>
+</head>
+<body class="hero">
+  <div class="wave"></div>
+  <div>
+    <div class="brand"><img src="../assets/icon-master.png" alt="">Voltura Markdown</div>
+    <h1>Markdown,<br><span>at full speed.</span></h1>
+    <p class="lead">A native Markdown reader and editor for Windows.</p>
+    <p class="address">markdown.voltura.se</p>
+  </div>
+  <div class="window"><img id="reader" alt="Island notes"></div>
+  <script>
+    const theme = location.search === "?light" ? "light" : "dark";
+    document.documentElement.dataset.theme = theme;
+    document.getElementById("reader").src = "../site/assets/reader-" + theme + ".webp";
+  </script>
+</body>
+</html>

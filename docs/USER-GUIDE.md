@@ -16,11 +16,13 @@ The reader starts in a normal window without a document, and fullscreen when lau
 
 Select text in the reader or raw-source view, then press **Ctrl+C** or right-click the highlighted text. **Selection copied to clipboard** confirms the copy.
 
+Right-click a code block to wrap long lines or show line numbers. The choices apply to all code blocks and persist across sessions. The chevron collapses or expands one block. Search expands hidden matches. Line numbers and wrapping leave the copied code intact.
+
 Code blocks have a copy icon in their upper-right corner. Hover to see **Copy code to clipboard**; click to copy the complete block, with indentation and line breaks preserved. **Copied!** confirms success.
 
 Fenced blocks with a language label use basic syntax coloring in both themes: PowerShell (`powershell`, `pwsh`, `ps1`), TypeScript/JavaScript (`typescript`, `ts`, `tsx`, `javascript`, `js`, `jsx`), C# (`csharp`, `cs`, `c#`), C/C++, Python, JSON/JSONC, SQL, and shell/Bash. Unlabeled and unknown languages remain plain text.
 
-Inline code has a subtle background. Colored links show their destination on hover; internal heading links navigate within the document and keep synchronized Live source aligned.
+Inline code has a subtle background. Colored links show their destination on hover; internal heading links navigate within the document and keep the synchronized source pane aligned.
 
 Supported HTML includes tables with merged cells, captions, nested tables and images; explicit image dimensions, light/dark pictures, small text, subscripts, superscripts, and keyboard keys. Simple SVG badges retain sharp text as zoom changes, and adjacent Markdown badges wrap together. Exceptionally large rich table bands show readable child blocks instead of table geometry. See [supported formats and limits](COMPATIBILITY.md) for the native presentation subset.
 
@@ -31,6 +33,11 @@ Supported HTML includes tables with merged cells, captions, nested tables and im
 | Find | Ctrl+F / magnifier |
 | Next / previous match | Enter or F3 / Shift+Enter or Shift+F3 |
 | Reload the current file in Reader mode | F5 |
+| Search the document outline | Ctrl+Shift+O |
+| Back / Forward after a jump | Alt+Left / Alt+Right or mouse side buttons |
+| Next / previous link, then open | F7 / Shift+F7, then Enter |
+| Wrap code / show line numbers in Reader | Ctrl+Shift+W / Ctrl+Shift+L |
+| Collapse or expand code in Reader | Ctrl+Shift+J |
 | Formatted / source | Ctrl+Shift+V / code |
 | Light / dark | Sun; three-dot menu → Use Windows theme |
 | Fullscreen | F11 / corners |
@@ -50,9 +57,15 @@ Zooming reveals **−, percentage, +** floating over the lower-right corner, ins
 
 Fullscreen controls hide after inactivity and return with pointer movement or keyboard focus. Change **Start fullscreen** in the three-dot menu. Theme, zoom, startup mode, and window placement are remembered.
 
+## Navigate and read with the keyboard
+
+Press **Ctrl+Shift+O**, type part of a heading and use the arrow keys to select a result. **Enter** jumps to the section. **Alt+Left** returns to the previous reading position, including after following a heading link or starting a search. Use **Alt+Right** to move forward again. History stays in the current document.
+
+**F7** and **Shift+F7** move between links in the formatted reader. **Enter** opens the selected link. The reader exposes document text, selection, heading styles and visible text ranges to Windows UI Automation. Windows contrast themes take priority over the app palette.
+
 ## Find text
 
-Press **Ctrl+F** and type a phrase. The first match appears without waiting for the total count. The count fills in afterward, for example **3 of 12**; **0 of 0** means no matches. Search is case-insensitive and counts overlapping occurrences consistently in both directions.
+Press **Ctrl+F** and type a phrase. The first match appears without waiting for the total count. The count fills in afterward, for example **3/12**. **0/0** means no matches. Search is case-insensitive and counts overlapping occurrences consistently in both directions.
 
 Use **Enter** or **F3** for the next hit, and **Shift+Enter** or **Shift+F3** for the previous hit. Navigation wraps at either end. A shortcut hint appears below the field for multiple hits when the window has enough room. Matches keep about two text lines above them for context when preceding content and viewport space allow. **Escape** closes search.
 
@@ -60,31 +73,35 @@ Use **Enter** or **F3** for the next hit, and **Shift+Enter** or **Shift+F3** fo
 
 Choose **Edit Markdown** in the three-dot menu or press **Ctrl+E**. **Ctrl+N** creates an untitled draft. If a full file path supplied at startup does not exist, the app asks whether to create a draft at that location. No file is written until Save.
 
-The edit toolbar provides Heading (levels 1–6 or Normal text), Bold (**Ctrl+B**), Italic (**Ctrl+I**), Underline (**Ctrl+U**), Link (**Ctrl+K**), Code, List, Image, and Insert. Insert includes tables, images, bulleted/numbered/task lists, quotes, code blocks, horizontal rules, strikethrough, and inline code. Table asks for body rows and columns and adds a header row. Link and image dialogs accept text and a destination; Image also offers a file picker and a Placeholder button for `![Image description](<path/to/image.png>)`. Image destinations can be local file paths or HTTPS URLs. Helpers apply to the selection or insert selected placeholder text, and each helper can be undone once with **Ctrl+Z**. **Ctrl+Y** redoes it. **More…** holds overflow actions in narrow windows. Underline inserts `<u>…</u>`, which the reader supports; Markdown underscores retain their usual emphasis meaning.
+The edit toolbar provides Heading (levels 1–6 or Normal text), Bold (**Ctrl+B**), Italic (**Ctrl+I**), Underline (**Ctrl+U**), Link (**Ctrl+K**), Code, List, Image, and Insert. Insert includes tables, images, bulleted/numbered/task lists, quotes, code blocks, horizontal rules, strikethrough, and inline code. Table asks for body rows and columns and adds a header row. Link and image dialogs accept text and a destination; Image also offers a file picker and a Placeholder button for `![Image description](<path/to/image.png>)`. Image destinations can be local file paths or HTTPS URLs. Helpers apply to the selection or insert selected placeholder text, and each helper can be undone once with **Ctrl+Z**. **Ctrl+Y** redoes it. **More…** holds document actions and any tools that do not fit in the window. Underline inserts `<u>…</u>`, which the reader supports; Markdown underscores retain their usual emphasis meaning.
 
-**Live** keeps source and formatted preview visible together and refreshes after a typing pause. Edit sessions opened in windows at least 1000 logical pixels wide start with source on the left and live preview on the right. Smaller windows start with the source/preview toggle; enabling Live manually stacks the panes. Drag the dotted divider to adjust pane widths side by side or pane heights when stacked. Live can be turned off at any size. **Code** wraps the selection in a fenced code block or inserts a selected placeholder.
+**Split** keeps the source and formatted preview together. The preview refreshes after a typing pause. Windows at least 1,000 logical pixels wide start with the source on the left and preview on the right. Smaller windows start in **Source** and stack the panes when you choose **Split**. Drag the divider to adjust the panes. Switch to **Source** or **Preview** at any time.
+
+Check a task in the preview to update the Markdown in the draft. You can also press **Ctrl+Enter** on a task line in source after the preview has caught up. Each change has one Undo step. Reader mode remains read-only. **Code** wraps the selection in a fenced block or inserts a selected placeholder.
 
 **Preview** or **Ctrl+Shift+V** shows the formatted draft; **Source** returns to editing with caret, scroll, and undo history retained. **Ctrl+F** opens Find; **Ctrl+H** opens Find/Replace, with Match case, Whole word, Replace, and Replace All. Replace All runs in the background and creates one undo step. A changed draft rejects an older replacement result.
 
-Enter continues list numbers, unchecked tasks, quotes, and indentation; an empty item ends its marker. Shift+Enter inserts a source newline without continuing a list marker. Tab inserts a tab at the caret or indents selected lines; Shift+Tab removes indentation. **Ctrl+Tab** moves to the edit controls, where Tab/Shift+Tab move between controls. Insert → **Document outline** (**Ctrl+Shift+O**) jumps to a heading. **Link to heading** inserts an internal heading link. Ctrl+click a live-preview heading to reach its source. Live-preview scrolling is synchronized proportionally in both directions; Insert can turn synchronization off.
+Enter continues list numbers, unchecked tasks, quotes, and indentation; an empty item ends its marker. Shift+Enter inserts a source newline without continuing a list marker. Tab inserts a tab at the caret or indents selected lines; Shift+Tab removes indentation. **Ctrl+Tab** moves to the edit controls, where Tab/Shift+Tab move between controls. More → **Document outline** (**Ctrl+Shift+O**) filters headings and jumps to a section. Insert → **Link to heading** creates an internal link. Ctrl+click a preview block to reach its source. Split scrolling follows the source location of rendered blocks in both directions. Turn this off in More → **Synchronize split scrolling**.
 
-Insert → **Edit table at caret** adds/removes rows and columns or changes a column's alignment. Place the caret in the relevant cell first; header rows and the last column cannot be deleted. **Source and code highlighting** colors the visible source after a pause, with common code tokens inside fenced blocks. It can be switched off in Insert.
+More → **Document statistics** (**Ctrl+Shift+D**) counts words, characters and lines in the Markdown source, including text in code and link destinations. It also shows selection counts, the starting line and column and the saved file's encoding, line endings and byte size. Counts run only when requested.
+
+Insert → **Edit table at caret** adds/removes rows and columns or changes a column's alignment. Place the caret in the relevant cell first; header rows and the last column cannot be deleted. **Source and code highlighting** colors the visible source after a pause, with common code tokens inside fenced blocks. It can be switched off in More.
 
 Save a document before adding managed images. Drop an image file into an editing window, use **Copy image into assets folder**, or paste a clipboard image with Ctrl+V / **Paste image from clipboard**. Files are copied into `<document-name>.assets` beside the document; names never overwrite an existing image. PNG/JPEG/GIF/SVG/BMP/WebP file types are accepted; preview depends on Windows image codecs and the supported SVG subset. Clipboard images are encoded as PNG in the background. Markdown-file drops still open documents normally. Save As rebases local image/link destinations when changing folders; it leaves the existing asset files in place.
 
-Insert → **Export HTML** writes a formatted document with local links and images resolved against the Markdown file. **Print / PDF** opens the Windows printer chooser, lays out tables, and embeds available images. Select Microsoft Print to PDF to choose a PDF filename. Exporting and printing do not save or alter the draft.
+More → **Export HTML** writes a formatted document with local links and images resolved against the Markdown file. **Print / PDF** opens the Windows printer chooser, lays out tables, and embeds available images. Select Microsoft Print to PDF to choose a PDF filename. Exporting and printing do not save or alter the draft.
 
-Validation runs after a short typing pause and before saving. The warning list identifies unclosed code fences, missing local link/image targets, and same-document heading links without targets. Select a warning to jump to its source. Relative-file checks wait for a save location in untitled documents. Remote URLs and network-share targets are not checked. Large warning lists show the first 500 issues plus an omitted count. Warnings allow saving; they are suggestions, not a claim that Markdown is invalid.
+Validation runs after a short typing pause. Saving can finish while link targets are still being checked. The warning list identifies unclosed code fences, missing local link/image targets, and same-document heading links without targets. Select a warning to jump to its source. Relative-file checks wait for a save location in untitled documents. Remote URLs and network-share targets are not checked. Large warning lists show the first 500 issues plus an omitted count. Warnings allow saving; they are suggestions, not a claim that Markdown is invalid.
 
 **Ctrl+S** saves; **Ctrl+Shift+S** opens Save As. Existing encodings, BOMs, and unchanged line endings are retained; new files default to UTF-8 without BOM and Windows line endings. If the original encoding cannot represent an edit, the app asks before converting to UTF-8. Changes made by another app produce an overwrite/Save As/cancel choice. Save failures retain the draft.
 
-An asterisk marks unsaved changes. **View mode** switches from editing to reading. It prompts to save, discard, or cancel when necessary, as do Escape, opening another document, New, and closing. In preview, Escape returns to source first. Update restarts are deferred while a modified draft is open. Reading remains read-only, and editor components load only on entering edit mode.
+An asterisk marks unsaved changes. **Read** switches from editing to reading. It prompts to save, discard, or cancel when necessary, as do Escape, opening another document, New, and closing. In preview, Escape returns to source first. Update restarts are deferred while a modified draft is open. Reading remains read-only, and editor components load only on entering edit mode.
 
-Local crash-recovery snapshots are written in the background while editing, including during continuous typing, under `%LOCALAPPDATA%\Voltura\Markdown\Recovery`. They never save over the original file. After a crash, open a new draft and choose Insert → **Recover draft**. Recovery opens an unsaved document for Save As. Drafts in a running process are excluded; successful saves, undo back to the clean baseline, explicit discard, and normal closing clear obsolete snapshots. An abrupt crash can still lose changes since the last completed checkpoint. The original file always requires explicit Save.
+Local crash-recovery snapshots are written in the background while editing, including during continuous typing, under `%LOCALAPPDATA%\Voltura\Markdown\Recovery`. They never save over the original file. After a crash, open a new draft. Choose **Recover…** on the toolbar or More → **Recover draft** (**Ctrl+Shift+R**). Filter the list, inspect a preview and open the snapshot as an unsaved document for Save As. Drafts in a running process are excluded; successful saves, undo back to the clean baseline, explicit discard, and normal closing clear obsolete snapshots. An abrupt crash can still lose changes since the last completed checkpoint. The original file always requires explicit Save.
 
 ### Editing shortcuts
 
-Insert → **Cancel pending action** stops an active background image, replacement, or export operation. Crash snapshots support up to 64 million UTF-16 code units and 128 MiB of encoded snapshot data; a warning reports a checkpoint that cannot be written. Source highlighting processes a bounded visible region after a pause. Table helpers are bounded to 1 MiB, 10,000 rows, and 256 columns to keep interactive commands responsive.
+More → **Cancel pending action** stops an active background image, replacement, or export operation. Crash snapshots support up to 64 million UTF-16 code units and 128 MiB of encoded snapshot data; a warning reports a checkpoint that cannot be written. Source highlighting processes a bounded visible region after a pause. Table helpers are bounded to 1 MiB, 10,000 rows, and 256 columns to keep interactive commands responsive.
 
 | Action | Shortcut |
 | --- | --- |
@@ -92,9 +109,11 @@ Insert → **Cancel pending action** stops an active background image, replaceme
 | Bulleted / numbered / task list | Ctrl+Shift+8 / Ctrl+Shift+7 / Ctrl+Shift+9 |
 | Code block / inline code | Ctrl+Shift+C / Ctrl+Shift+K |
 | Quote / strikethrough | Ctrl+Shift+Q / Ctrl+Shift+X |
-| Image / live preview | Ctrl+Shift+I / Ctrl+Shift+L |
-| Undo / redo | Ctrl+Z / Ctrl+Y; also available in Insert |
+| Image / Split | Ctrl+Shift+I / Ctrl+Shift+L |
+| Undo / redo | Ctrl+Z / Ctrl+Y or More |
 | Find / Replace / outline | Ctrl+F / Ctrl+H / Ctrl+Shift+O |
+| Document statistics / recover draft | Ctrl+Shift+D / Ctrl+Shift+R |
+| Toggle a task on the current line | Ctrl+Enter |
 
 ## File actions
 
@@ -105,7 +124,7 @@ The three-dot menu provides:
 - **Open file directory** to show the document in Explorer.
 - **Edit file with…** to choose an installed editor through Windows.
 
-Voltura Markdown checks open files for changes in the background. Choose **Reload** to read the latest file or **Dismiss** to keep the current version until the file changes again. Press **F6** to focus the notice. The editor asks before discarding unsaved changes. You can also use Insert → **Reload from disk** while editing. Saving still checks the exact disk contents for conflicts. Menus, dialogs, and file/print pickers follow the app's light/dark theme.
+Voltura Markdown checks open files for changes in the background. Choose **Reload** to read the latest file or **Dismiss** to keep the current version until the file changes again. Press **F6** to focus the notice. The editor asks before discarding unsaved changes. You can also use More → **Reload from disk** while editing. Saving still checks the exact disk contents for conflicts. Menus, dialogs, and file/print pickers follow the app's light/dark theme.
 
 ## Install, update, and defaults
 

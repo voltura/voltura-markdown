@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.0 - 2026-12-21
+
+- Open large documents faster and keep the first search result independent of counting. Reuse complete search indexes when moving between matches.
+- Filter headings in the reader or editor, navigate back and forward, and reach links with F7. Expose reader text and selection to Windows UI Automation.
+- Keep the current passage in view across reloads and layout changes. Size Markdown table columns to fit their content and support small inline HTML icons.
+- Add labeled GitHub alerts, task toggles with Undo, semantic HTML lists and code wrapping, line numbers and folding.
+- Group editing tools under Source, Split, Preview, Insert and More. Add selection statistics, searchable recovery previews and source jumps from preview blocks.
+- Check file identity and contents around saves and overwrite prompts. Flush crash checkpoints and reject incomplete snapshots. Share draft analysis between preview, outline and save.
+- Respect Windows contrast colors in the reader and editor. Keep slow image and file requests from blocking window closure.
+
 ## 1.3.9 - 2026-11-09
 
 - Press F5 in Reader mode to reload the current file from disk and keep your reading position where possible, even after dismissing the file-change notice.
@@ -34,7 +44,7 @@
 - Add a context menu for document links.
 
 
-## 1.3.3 — 2026-10-20
+## 1.3.3 - 2026-10-20
 
 - Improve heading conversion and navigation, outline labels, list editing, and table commands while preserving surrounding Markdown.
 - Preserve local links when saving elsewhere, including HTML links, encoded filenames, and query strings.

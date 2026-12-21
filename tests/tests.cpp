@@ -1,6 +1,8 @@
 #include "document.h"
 #include "image-layout.h"
+#include "layout-index.h"
 #include "md4c-html.h"
+#include "reader-navigation.h"
 #include "search.h"
 #include "table-layout.h"
 #include <algorithm>
@@ -8,9 +10,18 @@
 #include <fstream>
 #include <iostream>
 #include <psapi.h>
+#include <random>
 #include <stdexcept>
 #include <thread>
 using namespace vm;
+static_assert(sizeof(Block) <= 88, "block metadata must stay compact on x64");
+#ifdef __SANITIZE_ADDRESS__
+// Instrumentation checks every allocation and load. Keep the large fixtures
+// and correctness assertions, but measure performance on the Release binary.
+constexpr auto tableTimeout = std::chrono::seconds(30);
+#else
+constexpr auto tableTimeout = std::chrono::seconds(1);
+#endif
 void require(bool condition, const char *message) {
     if (!condition)
         throw std::runtime_error(message);
@@ -28,6 +39,124 @@ void validate(const Document &d) {
 }
 int wmain(int argc, wchar_t **argv) {
     try {
+        if (argc > 1 && std::wstring(argv[1]) == L"--html") {
+            std::string s((std::istreambuf_iterator<char>(std::cin)), {}), out;
+            int result = md_html(
+                s.data(), (MD_SIZE)s.size(),
+                [](const MD_CHAR *text, MD_SIZE size, void *data) {
+                    ((std::string *)data)->append(text, size);
+                },
+                &out, 0, 0);
+            // Exercise the actual native document adapter on every spec example as well.
+            validate(parse(fromUtf8(s), nullptr, 0));
+            std::cout << out;
+            return result;
+        }
+        if (argc > 2 && std::wstring(argv[1]) == L"--benchmark") {
+            auto begin = std::chrono::steady_clock::now();
+            auto d = load(argv[2]);
+            validate(d);
+            PROCESS_MEMORY_COUNTERS_EX memory{};
+            GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&memory, sizeof(memory));
+            std::cout
+                << "{\"read_ms\":" << d.readMs << ",\"parse_ms\":" << d.parseMs << ",\"total_ms\":"
+                << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count()
+                << ",\"source_chars\":" << d.source().size() << ",\"blocks\":" << d.blocks.size()
+                << ",\"working_set_bytes\":" << memory.WorkingSetSize
+                << ",\"peak_working_set_bytes\":" << memory.PeakWorkingSetSize << "}\n";
+            return 0;
+        }
+        {
+            auto longLine = std::wstring(8191, L'a') + L"🙂" + std::wstring(8194, L'ö') + L"界";
+            auto sample = parse(longLine, nullptr, 0xffffffff, true);
+            require(sample.text == longLine + L"\n" && sample.blocks.size() >= 3,
+                    "decode Unicode across byte and layout chunk boundaries");
+            for (size_t i = 0; i < sample.blocks.size(); ++i) {
+                auto start = sample.blocks[i].start;
+                require(sample.sourceStarts[i] == start &&
+                            !(sample.text[start] >= 0xdc00 && sample.text[start] <= 0xdfff),
+                        "each long line piece starts on the correct UTF-16 boundary");
+            }
+            auto spaces = std::wstring(8191, L'a') + L"   b";
+            require(parse(spaces).text == std::wstring(8191, L'a') + L" b\n",
+                    "collapse whitespace across decoder chunks");
+        }
+        {
+            std::wstring source = L"# Start\n\n§ 🙂\n\n~~~cpp\n";
+            auto code = source.size();
+            for (int line = 0; line < 3200; ++line)
+                source += L"int n = " + std::to_wstring(line) + L"; // å🙂\n";
+            source += L"~~~\n\n# End";
+            auto sample = parse(source, nullptr, 0xffffffff, true);
+            size_t pieces = 0;
+            for (size_t i = 0; i < sample.blocks.size(); ++i) {
+                auto &block = sample.blocks[i];
+                if (block.kind != Kind::Code)
+                    continue;
+                auto offset = code + block.start - block.codeStart;
+                auto actual = sample.sourceStarts[i];
+                require(actual == offset || (source[offset] == L'\n' && actual == offset + 1),
+                        "each long code piece maps to its own Unicode source offset");
+                ++pieces;
+            }
+            require(pieces > 6 && sample.sourceStarts.back() == source.find(L"# End"),
+                    "source mapping resumes at the heading after long code");
+        }
+        {
+            auto grid = parse(L"| ID | Description | Count | Cost | Due | OK |\n"
+                              L"|---|---|---|---|---|---|\n"
+                              L"| 1 | A longer description that benefits from space | 52 | 7 | Now | Y |\n");
+            auto offsets = markdownColumnOffsets(grid, grid.blocks.front(), 600, 1);
+            require(offsets.size() == 7 && offsets.back() == 600 && offsets[2] - offsets[1] > offsets[1] * 2,
+                    "compact numeric columns leave space for prose and fit the viewport");
+            require(offsets == markdownColumnOffsets(grid, grid.blocks.back(), 600, 1),
+                    "direct navigation uses identical column geometry");
+            require(markdownColumnOffsets(grid, grid.blocks.front(), 200, 1).back() > 200,
+                    "narrow view keeps table cells readable");
+        }
+        {
+            Heights geometry;
+            geometry.build(100003, [](size_t i) { return i % 47 == 0 ? 0. : 3.125 + i % 12; });
+            for (size_t i = 3; i < geometry.values.size(); i += 13)
+                geometry.set(i, 12.5);
+            double sum = 0;
+            for (size_t i = 0; i < geometry.values.size(); ++i) {
+                require(geometry.before(i) == sum, "height index prefix sums after updates");
+                if (geometry.values[i] > 0)
+                    require(geometry.find(sum) == i, "height index locates exact block start");
+                sum += geometry.values[i];
+            }
+            require(geometry.total() == sum, "height index includes final partial page");
+            auto before = parse(L"Word with **bold** text.");
+            auto changed = parse(L"Lead\n\nWord with **bold** text.");
+            auto restyled = parse(L"Word with *bold* text.");
+            require(sameTextLayout(before, before.blocks[0], changed, changed.blocks[1]),
+                    "reuse identical styles after shifted source");
+            require(!sameTextLayout(before, before.blocks[0], restyled, restyled.blocks[0]),
+                    "do not reuse when markup changes without changing text");
+        }
+        {
+            auto d = parse(L"# Section\n\nOld\n\nRepeat\n\nHere\n\nRepeat\n\nAfter");
+            ReadingMark mark{4, 3.5, 2.f};
+            mark.capture(d.blocks, d.text);
+            auto changed = parse(L"Intro\n\nExtra\n\n" + d.source());
+            require(mark.resolve(changed.blocks, changed.text) == 6, "reload locates paragraph by context");
+            auto modified = parse(L"Intro\n\n# Section\n\nOld\n\nElse\n\nHere\n\nChanged\n\nAfter");
+            require(mark.resolve(modified.blocks, modified.text) == 5, "reload handles an edited paragraph");
+            ReadingHistory history;
+            history.remember(mark);
+            auto prior = history.step(false, ReadingMark{0});
+            require(prior && prior->block == 4 && prior->within == 3.5 && history.available(true),
+                    "back retains logical reading position");
+            history.remember(ReadingMark{2});
+            require(!history.available(true) && !history.step(true, mark), "new jump clears forward history");
+            DocumentOutline index;
+            auto document = std::make_shared<Document>(parse(L"# One\n\n## Two"));
+            require(index.get(document).size() == 2, "reader heading picker");
+            document = std::make_shared<Document>(parse(L"Body"));
+            require(index.get(document).empty() && index.anchors.empty(),
+                    "outline invalidated on replacement");
+        }
         {
             std::wstring source = L"# Å \U0001f642\n\nBefore.\n\n![](large.png)\n\n"
                                   L"<div>\n<p>Caption</p>\n<img src='large.png'>\n"
@@ -71,33 +200,6 @@ int wmain(int argc, wchar_t **argv) {
                             "indexed anchors survive repaired tags and separate HTML fragments");
             }
         }
-        if (argc > 1 && std::wstring(argv[1]) == L"--html") {
-            std::string s((std::istreambuf_iterator<char>(std::cin)), {}), out;
-            int result = md_html(
-                s.data(), (MD_SIZE)s.size(),
-                [](const MD_CHAR *text, MD_SIZE size, void *data) {
-                    ((std::string *)data)->append(text, size);
-                },
-                &out, 0, 0);
-            // Exercise the actual native document adapter on every spec example as well.
-            validate(parse(fromUtf8(s), nullptr, 0));
-            std::cout << out;
-            return result;
-        }
-        if (argc > 2 && std::wstring(argv[1]) == L"--benchmark") {
-            auto begin = std::chrono::steady_clock::now();
-            auto d = load(argv[2]);
-            validate(d);
-            PROCESS_MEMORY_COUNTERS_EX memory{};
-            GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&memory, sizeof(memory));
-            std::cout
-                << "{\"read_ms\":" << d.readMs << ",\"parse_ms\":" << d.parseMs << ",\"total_ms\":"
-                << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count()
-                << ",\"source_chars\":" << d.source.size() << ",\"blocks\":" << d.blocks.size()
-                << ",\"working_set_bytes\":" << memory.WorkingSetSize
-                << ",\"peak_working_set_bytes\":" << memory.PeakWorkingSetSize << "}\n";
-            return 0;
-        }
         {
             std::wstring comment = L"<!--\n<p>Hidden example</p>\n";
             for (unsigned i = 0; i < 6000; ++i)
@@ -135,8 +237,7 @@ int wmain(int argc, wchar_t **argv) {
                 auto begin = std::chrono::steady_clock::now();
                 auto table = parse(source, nullptr, 0xffffffff, sourceMap);
                 auto elapsed = std::chrono::steady_clock::now() - begin;
-                require(elapsed < std::chrono::seconds(1),
-                        "many table row groups parse without quadratic scans");
+                require(elapsed < tableTimeout, "many table row groups parse without quadratic scans");
                 validate(table);
                 require(table.blocks.size() == rows.size(), "all table rendering bands retained");
                 for (size_t i = 0; i < table.blocks.size(); ++i) {
@@ -166,7 +267,7 @@ int wmain(int argc, wchar_t **argv) {
             auto begin = std::chrono::steady_clock::now();
             auto mapped = parse(source, nullptr, 0xffffffff, true);
             auto elapsed = std::chrono::steady_clock::now() - begin;
-            require(elapsed < std::chrono::seconds(1), "implied HTML tags keep preview mapping fast");
+            require(elapsed < tableTimeout, "implied HTML tags keep preview mapping fast");
             validate(mapped);
             auto reader = parse(source);
             require(mapped.text == reader.text && mapped.blocks.size() == reader.blocks.size(),
@@ -203,13 +304,73 @@ int wmain(int argc, wchar_t **argv) {
                         countMatches(text, L"", 0, cancel).total == 0 &&
                         findMatch(text, L"", 0, false, cancel) == -1,
                     "empty and missing searches");
+            for (wchar_t a = 1; a < 128; ++a)
+                for (wchar_t b = 1; b < 128; ++b)
+                    for (bool exact : {false, true})
+                        require(matchesAt({&a, 1}, {&b, 1}, 0, {exact, false}) ==
+                                    (CompareStringOrdinal(&a, 1, &b, 1, !exact) == CSTR_EQUAL),
+                                "ASCII search matches Windows ordinal comparison");
+            std::wstring repeatedText(500000, L'a');
+            repeatedText[70001] = L'x';
+            auto packed = indexMatches(repeatedText, L"aa", cancel, {}, 70002);
+            require(packed.count.total == 499997 && packed.count.beforeStart == 70000 &&
+                        packed.bits.size() == (repeatedText.size() + 63) / 64 &&
+                        packed.offsets.size() <= MatchIndex::markerLimit,
+                    "dense index uses one bit per source unit and counts overlaps");
+            std::vector<std::pair<uint32_t, uint32_t>> visible;
+            packed.visible(69999, 70006, [&](uint32_t a, uint32_t b) { visible.emplace_back(a, b); });
+            require(visible == std::vector<std::pair<uint32_t, uint32_t>>{{69998, 70001}, {70002, 70007}},
+                    "dense highlights include leading overlaps and preserve gaps");
+            for (auto sample : {std::wstring(L"aa abaaa   aab"),
+                                std::wstring(120000, L'a') + std::wstring(130001, L'-') + L"aa" +
+                                    std::wstring(80000, L'-') + std::wstring(70001, L'a')}) {
+                auto search = indexMatches(sample, L"aa", cancel);
+                for (uint32_t at : {0u, 1u, 6u, 63u, 64u, 65u, 119998u, 119999u, 120000u, 176325u, 250001u,
+                                    250002u, 250003u, 329998u, (uint32_t)sample.size()})
+                    for (bool backwards : {false, true})
+                        require(search.seek(at, backwards) == findMatch(sample, L"aa", at, backwards, cancel),
+                                "indexed jumps match linear overlapping search including gaps and wrapping");
+            }
+            // Independent oracle for mixed dense and sparse runs, including
+            // starts on either side of a 64-bit boundary and wraparound.
+            std::mt19937 random(0x56D);
+            for (unsigned density : {0u, 1u, 25u, 75u, 100u}) {
+                std::wstring fixture(350007, L'-');
+                std::vector<uint32_t> expected;
+                for (uint32_t i = 0; i < fixture.size(); ++i) {
+                    if ((i < 109999 || i >= 170002) && random() % 100 < density) {
+                        fixture[i] = L'a';
+                        if (i && fixture[i - 1] == L'a')
+                            expected.push_back(i - 1);
+                    }
+                }
+                auto index = indexMatches(fixture, L"aa", cancel);
+                require(index.count.total == expected.size(), "randomized overlapping hit count");
+                for (int i = 0; i < 2048; ++i) {
+                    uint32_t at = random() % ((uint32_t)fixture.size() + 1);
+                    auto it = std::lower_bound(expected.begin(), expected.end(), at);
+                    int next = expected.empty() ? -1 : (int)(it == expected.end() ? expected.front() : *it);
+                    int prev = expected.empty()
+                                   ? -1
+                                   : (int)(it == expected.begin() ? expected.back() : *std::prev(it));
+                    require(index.seek(at, false) == next && index.seek(at, true) == prev,
+                            "indexed navigation agrees with a separate list of all overlapping matches");
+                }
+            }
             auto indexed = indexMatches(L"aa aa\nAA", L"aa", cancel);
-            require(indexed.offsets == std::vector<uint32_t>{0, 3, 6} && indexed.lines == std::vector<uint32_t>{0, 1} && indexed.totalLines == 2,
+            require(indexed.offsets == std::vector<uint32_t>{0, 3, 6} &&
+                        indexed.lines == std::vector<uint32_t>{0, 1} && indexed.totalLines == 2,
                     "match index includes sorted offsets and unique logical lines");
-            require(indexMatches(L"aaaaa", L"aa", cancel).offsets == std::vector<uint32_t>{0, 1, 2, 3}, "indexed overlapping matches");
-            require(indexMatches(L"aa AA", L"aa", cancel, {true, false}).offsets == std::vector<uint32_t>{0}, "case sensitive index");
-            require(indexMatches(L"cat scatter cat_ cat2 cat\u0301 cat", L"cat", cancel, {false, true}).offsets == std::vector<uint32_t>{0, 27}, "whole words exclude letters digits underscore and combining marks");
-            require(findMatch(L"aa AA", L"aa", 0, true, cancel, {true, false}) == 0, "case sensitive backward wrap");
+            require(indexMatches(L"aaaaa", L"aa", cancel).offsets == std::vector<uint32_t>{0, 1, 2, 3},
+                    "indexed overlapping matches");
+            require(indexMatches(L"aa AA", L"aa", cancel, {true, false}).offsets == std::vector<uint32_t>{0},
+                    "case sensitive index");
+            require(
+                indexMatches(L"cat scatter cat_ cat2 cat\u0301 cat", L"cat", cancel, {false, true}).offsets ==
+                    std::vector<uint32_t>{0, 27},
+                "whole words exclude letters digits underscore and combining marks");
+            require(findMatch(L"aa AA", L"aa", 0, true, cancel, {true, false}) == 0,
+                    "case sensitive backward wrap");
             cancel = true;
             require(indexMatches(text, L"one", cancel).offsets.empty(), "cancelled index is not published");
             require(countMatches(text, L"one", 0, cancel).total == 0 &&
@@ -454,7 +615,7 @@ int wmain(int argc, wchar_t **argv) {
             auto rows = tableRowOffsets(table, {21, 37});
             require(rows[table.cells[0].row] == 37 && rows[table.cells[1].row] == 0,
                     "native footer geometry follows the body with and without spans");
-            require(mapped.source == source && mapped.text == parse(source).text &&
+            require(mapped.source() == source && mapped.text == parse(source).text &&
                         mapped.sourceStarts.size() == mapped.blocks.size() &&
                         mapped.sourceStarts[0] == source.find(L"<tfoot>") &&
                         mapped.sourceStarts[1] == source.find(L"## After footer") &&
@@ -721,7 +882,7 @@ int wmain(int argc, wchar_t **argv) {
                     labels.push_back(keys.text.substr(run.start, run.length));
         require(labels == std::vector<std::wstring>{L"Ctrl", L"O", L"A", L"B"},
                 "keyboard tags retain distinct keycaps, including adjacent keys");
-        require(keys.source == shortcut && keys.text.find(L"Ctrl+O") != keys.text.npos &&
+        require(keys.source() == shortcut && keys.text.find(L"Ctrl+O") != keys.text.npos &&
                     keys.text.find(L"<kbd>") == keys.text.npos,
                 "keyboard styling preserves source and copied text without synthetic padding");
         auto nestedKeys = parse(L"<strong><kbd>Shift</kbd></strong> plain <kbd><kbd>F1</kbd></kbd>");
@@ -750,7 +911,8 @@ int wmain(int argc, wchar_t **argv) {
         validate(longKey);
         require(longKey.blocks.size() >= 3, "long keyboard content retains bounded layout blocks");
         auto longCode = parse(L"```cpp\n" + std::wstring(20000, L'x') + L"\n```");
-        static_assert(sizeof(Block) == 104, "Code grouping must not enlarge every document block");
+        static_assert(sizeof(Block) <= 88, "Keep common blocks compact");
+        static_assert(sizeof(Run) <= 32, "Shared URLs keep styled text compact");
         validate(longCode);
         require(longCode.blocks.size() >= 3 && std::all_of(longCode.blocks.begin(), longCode.blocks.end(),
                                                            [](const Block &block) {

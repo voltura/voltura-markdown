@@ -1,60 +1,55 @@
-"""Rebuild the website's 1200x630 sharing card with Pillow and Segoe UI.
+"""Render both sharing cards from local site styles and native reader captures.
 
-Uses the approved app icon without redrawing it. Development only; the website
-build copies the checked-in PNG and does not require Python or Pillow.
+Development only. Run with uv run --no-project --with playwright python
+scripts/create-social-preview.py. Pages serves the checked-in PNGs directly.
 """
 
 from pathlib import Path
-import os
-
-from PIL import Image, ImageDraw, ImageFont
+import argparse
+import struct
+from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
-SCALE = 2
-WIDTH, HEIGHT = 1200, 630
-
-
-def font(size, bold=False):
-    path = Path(os.environ.get("SystemRoot", "C:/Windows")) / "Fonts"
-    return ImageFont.truetype(str(path / ("segoeuib.ttf" if bold else "segoeui.ttf")), size * SCALE)
+TEMPLATE = Path(__file__).with_name("social-preview.html").resolve()
+CARDS = [("dark", 630, "social-preview.png"), ("light", 600, "social-preview-light.png")]
 
 
 def main():
-    image = Image.new("RGB", (WIDTH * SCALE, HEIGHT * SCALE))
-    draw = ImageDraw.Draw(image)
-    for y in range(HEIGHT * SCALE):
-        for x in range(WIDTH * SCALE):
-            glow = max(0, 1 - (((x / SCALE - 965) / 650) ** 2 + ((y / SCALE - 275) / 470) ** 2))
-            image.putpixel((x, y), tuple(round(a + b * glow) for a, b in ((12, 17), (23, 22), (39, 47))))
-
-    def text(x, y, value, size, color, bold=False):
-        draw.text((x * SCALE, y * SCALE), value, font=font(size, bold), fill=color)
-
-    def line(points, color, width=1):
-        draw.line(tuple(round(v * SCALE) for v in points), fill=color, width=width * SCALE)
-
-    for x in range(780, 1270, 36):
-        line((x, 0, x + 240, 240), "#20334b")
-
-    text(70, 57, "VOLTURA MARKDOWN", 23, "#b1d3f1", True)
-    line((72, 123, 140, 123), "#73e2ff", 5)
-    line((140, 123, 175, 123), "#8783ff", 5)
-    text(66, 170, "Markdown reader", 65, "#f7faff", True)
-    text(66, 247, "for Windows.", 65, "#8edfff", True)
-    text(71, 353, "Your notes. Your docs. Instantly readable.", 25, "#b7c8df")
-
-    with Image.open(ROOT / "assets/icon-master.png") as source:
-        icon = source.convert("RGBA")
-        icon.thumbnail((430 * SCALE, 430 * SCALE), Image.Resampling.LANCZOS)
-        image.paste(icon, (745 * SCALE, 102 * SCALE), icon)
-
-    line((72, 470, 1128, 470), "#32435d")
-    text(72, 503, "Free  ·  Windows 10 / 11  ·  Portable or installed", 23, "#d5e3f4")
-    text(72, 553, "markdown.voltura.se", 21, "#8edfff")
-    output = ROOT / "site/assets/social-preview.png"
-    output.parent.mkdir(parents=True, exist_ok=True)
-    image.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS).save(output, optimize=True)
-    print(f"Created {output} ({WIDTH}x{HEIGHT})")
+    options = argparse.ArgumentParser(description=__doc__)
+    options.add_argument("--channel", choices=("chrome", "msedge", "chromium"), default="chrome")
+    options.add_argument("--output", type=Path, default=ROOT / "site/assets")
+    args = options.parse_args()
+    rendered = {}
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel=args.channel, headless=True)
+        for theme, height, filename in CARDS:
+            page = browser.new_page(viewport={"width": 1200, "height": height}, device_scale_factor=1)
+            failures = []
+            page.on("requestfailed", lambda request: failures.append(request.url))
+            page.on("pageerror", lambda error: failures.append(str(error)))
+            page.goto(TEMPLATE.as_uri() + "?" + theme)
+            page.evaluate("() => Promise.all(Array.from(document.images, image => image.decode()))")
+            page.evaluate("() => document.fonts.ready")
+            if failures or not page.evaluate(
+                """() => Array.from(document.fonts).some(f => f.status === 'loaded')
+                   && document.querySelector('h1').getBoundingClientRect().right
+                       >= document.querySelector('h1 span').getBoundingClientRect().right
+                   && [...document.querySelectorAll('.brand, .window, .address')].every(element => {
+                     const rect = element.getBoundingClientRect();
+                     return rect.top >= 0 && rect.bottom <= innerHeight && rect.right <= innerWidth;
+                   })"""
+            ):
+                raise RuntimeError(f"Check sharing card assets and layout for {theme}: {failures}")
+            data = page.screenshot()
+            if struct.unpack(">II", data[16:24]) != (1200, height):
+                raise RuntimeError(f"Unexpected size for {filename}")
+            rendered[filename] = data
+            page.close()
+        browser.close()
+    args.output.mkdir(exist_ok=True, parents=True)
+    for filename, data in rendered.items():
+        (args.output / filename).write_bytes(data)
+        print(filename, len(data))
 
 
 if __name__ == "__main__":

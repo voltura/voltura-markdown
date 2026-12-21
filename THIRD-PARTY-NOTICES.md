@@ -27,6 +27,10 @@ Voltura Markdown's own application source, documentation, and current artwork ar
 - Statically included in the application; its license and notice are embedded in About / open-source licenses.
 - Source provenance and archive checksum: [vendor notes](third_party/lexbor/README.voltura.md).
 
+## Instrument Sans
+
+The product website uses a locally hosted copy of [Instrument Sans](https://github.com/Instrument/instrument-sans), copyright 2022 The Instrument Sans Project Authors. The [SIL Open Font License 1.1](site/assets/instrument-sans-OFL.txt) accompanies the web font. These files are exclusive to the website and its preview artwork.
+
 ## CommonMark specification examples
 
 `tests/commonmark-0.31.2.json` contains the 652 examples from **CommonMark Spec 0.31.2** (2024-01-28) by **John MacFarlane**. The specification is licensed under [Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](https://creativecommons.org/licenses/by-sa/4.0/); see the [legal code](https://creativecommons.org/licenses/by-sa/4.0/legalcode.en) and [upstream licensing notice](https://github.com/commonmark/commonmark-spec/blob/0.31.2/LICENSE).

@@ -1,15 +1,24 @@
+#include "background.h"
 #include "code-syntax.h"
+#include "code-view.h"
 #include "dialog-theme.h"
 #include "document.h"
 #include "editor.h"
 #include "empty-state.h"
+#include "file-watch.h"
 #include "image-layout.h"
 #include "images.h"
+#include "inline-icon.h"
+#include "layout-index.h"
+#include "picker.h"
+#include "reader-accessibility.h"
+#include "reader-navigation.h"
 #include "restart.h"
 #include "search.h"
 #include "shell.h"
 #include "table-layout.h"
 #include "updates.h"
+#include "window-job.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -53,54 +62,28 @@ struct Palette {
 D2D1_COLOR_F rgb(unsigned c, float a = 1) {
     return D2D1::ColorF(c, a);
 }
-Palette palette(bool dark) {
-    return dark ? Palette{rgb(0x101319), rgb(0xe5e9f0), rgb(0x929eaf),       rgb(0x1c222d),
-                          rgb(0x303a49), rgb(0x90b9ff), rgb(0x3865a0, .65f), rgb(0x181e28)}
-                : Palette{rgb(0xfafbfd), rgb(0x202938), rgb(0x66758a),       rgb(0xffffff),
-                          rgb(0xdce2eb), rgb(0x275fc7), rgb(0x94bbff, .55f), rgb(0xf0f3f8)};
+D2D1_COLOR_F directColor(COLORREF color, float alpha = 1) {
+    return D2D1::ColorF(GetRValue(color) / 255.f, GetGValue(color) / 255.f, GetBValue(color) / 255.f, alpha);
 }
-struct Heights {
-    std::vector<double> tree, values;
-    void reset(size_t n) {
-        tree.assign(n + 1, 0);
-        values.assign(n, 0);
-    }
-    void set(size_t i, double v) {
-        double delta = v - values[i];
-        values[i] = v;
-        for (++i; i < tree.size(); i += i & (~i + 1))
-            tree[i] += delta;
-    }
-    double before(size_t i) const {
-        double n = 0;
-        for (; i; i -= i & (~i + 1))
-            n += tree[i];
-        return n;
-    }
-    double total() const {
-        return before(values.size());
-    }
-    size_t find(double y) const {
-        size_t at = 0;
-        double sum = 0;
-        size_t step = 1;
-        while (step < tree.size())
-            step <<= 1;
-        for (; step; step >>= 1) {
-            auto next = at + step;
-            if (next < tree.size() && sum + tree[next] <= y) {
-                at = next;
-                sum += tree[next];
-            }
-        }
-        return std::min(at, values.empty() ? size_t(0) : values.size() - 1);
-    }
-};
+Palette palette(bool dark) {
+    auto &c = nativeColors(dark);
+    return {directColor(c.background),
+            directColor(c.text),
+            directColor(c.muted),
+            directColor(c.panel),
+            directColor(c.border),
+            directColor(c.accent),
+            contrastMode ? directColor(c.text, .27f)
+            : dark       ? rgb(0x3865a0, .65f)
+                         : rgb(0x94bbff, .55f),
+            directColor(c.code)};
+}
 struct Part {
     ComPtr<IDWriteTextLayout> layout;
     ComPtr<ID2D1Bitmap> bitmap;
     std::vector<D2D1_RECT_F> keycaps, inlineCode;
     std::vector<CodeToken> codeTokens;
+    std::vector<InlineIcon> icons;
     uint32_t start, length;
     float x = 0, y = 0, width = 0, height = 0;
     float headingDividerWidth = 0;
@@ -109,6 +92,8 @@ struct Layout {
     std::vector<Part> parts;
     std::vector<D2D1_RECT_F> tableBorders, tableHeaders;
     std::vector<float> cellEdges;
+    ComPtr<IDWriteTextLayout> lineNumbers;
+    float numberX = 0;
     ComPtr<ID2D1Bitmap> bitmap;
     float height = 0, width = 0, tableGap = 0, left = 0;
     bool imagePending = false, plain = false;
@@ -120,16 +105,22 @@ struct LoadedDocument {
     std::shared_ptr<Document> document;
     std::wstring error;
     FileStamp stamp;
-    std::optional<RestartView> reloadView;
+    std::optional<ReadingMark> reloadView;
+    Blocks rawBlocks;
+    LayoutSize geometry;
+    Heights estimates;
     bool restoreUnchanged = false;
     bool offerCreate = false, missing = false;
 };
-struct Worker {
-    std::thread thread;
-    std::shared_ptr<std::atomic_bool> cancel;
-    std::shared_ptr<std::atomic_bool> done;
-};
-struct App {
+struct App final : ReaderAccessibility {
+    AccessibleFrame accessibleFrame() override;
+    std::pair<uint32_t, uint32_t> visibleText() override;
+    uint32_t textAtPoint(POINT screen) override;
+    void selectText(uint32_t begin, uint32_t end) override;
+    void showText(uint32_t at, bool alignTop) override;
+    std::vector<double> textBounds(uint32_t from, uint32_t to) override;
+    void selectLink(bool previous);
+    bool focusOnLink = false;
     struct PreparedRenderer {
         std::atomic_bool ready = false;
         ComPtr<ID2D1Factory> factory;
@@ -213,13 +204,19 @@ struct App {
     bool zoomLayoutPending = false;
     struct CodeButton {
         size_t block;
-        D2D1_RECT_F bounds;
+        D2D1_RECT_F bounds, fold;
     };
+    CodeView codeView;
+    size_t pressedFold = SIZE_MAX;
+    void changeCodeDisplay(unsigned action, size_t index = SIZE_MAX);
+    size_t visibleCode();
     std::vector<CodeButton> codeButtons;
     float codePointerX = -1, codePointerY = -1;
     double codeButtonScroll = -1;
     float codeButtonHorizontal = -1;
     size_t pressedCode = SIZE_MAX, copiedCode = SIZE_MAX;
+    uint32_t pressedTask = UINT32_MAX;
+    uint64_t taskGeneration = 0;
     ULONGLONG copiedCodeUntil = 0;
     ULONGLONG copiedSelectionUntil = 0;
     static constexpr auto copiedSelectionNotice = L"Selection copied to clipboard";
@@ -309,21 +306,39 @@ struct App {
         searching = false;
         ShowWindow(search, SW_HIDE);
         updateFindControls();
+        history = {};
         editOriginal = doc;
         editor = std::make_unique<Editor>(hwnd, *doc, dark, (unsigned)dpi, create);
         editor->setExternalChange(observedStamp != watchedStamp);
+        presentFileChange();
         visibility(true);
         KillTimer(hwnd, 2);
         positions();
         editor->setVisible(true);
         editor->focus();
     }
-    std::deque<Block> rawBlocks;
+    Blocks rawBlocks;
+    ReadingHistory history;
+    DocumentOutline outlineIndex;
+    bool recordSearchOrigin = false;
     Heights heights;
+    std::weak_ptr<const Document> layoutDocument;
+    LayoutSize geometry;
+    LayoutSize layoutSize() const {
+        return {contentWidth(), zoom, source};
+    }
+    struct Reflow {
+        Heights index;
+        std::atomic_bool cancel = false, done = false;
+        std::wstring error;
+    };
+    std::shared_ptr<Reflow> reflow;
+    void updateEstimates();
+    void reuseLayouts(const Document &previous);
     std::unordered_map<size_t, Layout> cache;
     std::unordered_map<uint32_t, float> codeWidths;
     size_t cacheCost = 0;
-    std::vector<Worker> workers;
+    WindowJob<LoadedDocument> loadingJob;
     std::unique_ptr<Images> images;
     ComPtr<ID2D1Factory> d2d;
     ComPtr<IDWriteFactory> write;
@@ -340,6 +355,8 @@ struct App {
     bool firstPaint = false;
     enum class AssociationPhase { WaitingForPaint, Posted, Delay, Running, Finished };
     AssociationPhase associationPhase = AssociationPhase::WaitingForPaint;
+    static constexpr auto associationDelay = std::chrono::milliseconds(3000);
+    std::chrono::steady_clock::time_point associationDue;
     uint64_t associationReadyGeneration = UINT64_MAX;
     struct AssociationResult {
         std::atomic_bool done = false;
@@ -349,15 +366,9 @@ struct App {
     std::shared_ptr<AssociationResult> associationResult;
     HWND associationPanel = nullptr, changePanel = nullptr;
     std::array<HWND, 2> changeButtons{};
-    struct FileProbe {
-        uint64_t epoch = 0;
-        FileStamp stamp;
-        std::atomic_bool done = false;
-    };
-    std::shared_ptr<FileProbe> fileProbe;
+    FileWatch fileWatch;
     std::filesystem::path watchedPath;
     FileStamp watchedStamp, observedStamp;
-    uint64_t watchEpoch = 0;
     bool changePending = false, associationDeferred = false;
     std::wstring changeError;
     std::array<HWND, 3> associationButtons{};
@@ -400,7 +411,7 @@ struct App {
     std::vector<MenuRow> menuRows;
     struct SavedView {
         std::shared_ptr<Document> document;
-        std::deque<Block> raw;
+        Blocks raw;
         bool source;
         double scroll;
         float horizontal, zoom;
@@ -434,7 +445,7 @@ struct App {
             view.document = std::filesystem::absolute(pendingPath);
         else if (doc && !doc->path.empty()) {
             view.document = std::filesystem::absolute(doc->path);
-            view.digest = restartDigest(doc->source);
+            view.digest = restartDigest(doc->source());
         }
         view.block = heights.values.empty() ? 0 : heights.find(scroll);
         view.within = heights.values.empty() ? 0 : scroll - heights.before((size_t)view.block);
@@ -489,11 +500,11 @@ struct App {
         return point.x >= 0 && point.x < client.right && point.y >= 0 &&
                (point.y < top * scale() || PtInRect(&zoomBounds, point));
     }
-    std::deque<Block> &blocks() {
+    Blocks &blocks() {
         return source ? rawBlocks : doc->blocks;
     }
     const std::wstring &text() {
-        return source || doc->plainSource ? doc->source : doc->text;
+        return source || doc->plainSource ? doc->source() : doc->text;
     }
     float scale() const {
         return dpi / 96.f;
@@ -532,14 +543,14 @@ struct App {
         HBITMAP bitmap = CreateCompatibleBitmap(screen, dirty.right - dirty.left, dirty.bottom - dirty.top);
         auto oldBitmap = SelectObject(dc, bitmap);
         SetViewportOrgEx(dc, -dirty.left, -dirty.top, nullptr);
-        HBRUSH background = CreateSolidBrush(dark ? RGB(16, 19, 25) : RGB(250, 251, 253));
+        HBRUSH background = CreateSolidBrush(nativeColors(dark).background);
         FillRect(dc, &r, background);
         DeleteObject(background);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, dark ? RGB(146, 158, 175) : RGB(102, 117, 138));
+        SetTextColor(dc, nativeColors(dark).muted);
         auto oldFont = SelectObject(dc, uiFont ? uiFont : GetStockObject(DEFAULT_GUI_FONT));
         if (searching && showControls) {
-            auto box = CreateSolidBrush(dark ? RGB(28, 34, 45) : RGB(255, 255, 255));
+            auto box = CreateSolidBrush(nativeColors(dark).panel);
             auto oldBrush = SelectObject(dc, box);
             auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
             float boxWidth = searchBoxWidth(), sy = searchY();
@@ -560,10 +571,9 @@ struct App {
                           DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
             }
         }
-        std::wstring title = doc ? doc->path.filename().wstring() : L"";
-        if (editor && !informationView)
-            title = (editor->path().empty() ? L"Untitled" : editor->path().filename().wstring()) +
-                    std::wstring(editor->modified() ? L" *" : L"");
+        std::wstring title = editor && !informationView ? editor->headerTitle()
+                             : doc                      ? doc->path.filename().wstring()
+                                                        : L"";
         if (showControls && !searching && loading) {
 #ifdef VMD_TESTING
             if (!verifyFile.empty())
@@ -579,6 +589,8 @@ struct App {
                 };
                 COLORREF color = dark ? RGB(mix(16, 144), mix(19, 185), mix(25, 255))
                                       : RGB(mix(250, 39), mix(251, 95), mix(253, 199));
+                if (contrastMode)
+                    color = tint(systemColors.background, systemColors.text, (int)(alpha * 100));
                 HBRUSH dot = CreateSolidBrush(color);
                 auto previous = SelectObject(dc, dot);
                 float x = 36 + cosf(angle) * 7, y = 37 + sinf(angle) * 7;
@@ -610,8 +622,15 @@ struct App {
         }
         if (!a)
             return DefWindowProcW(w, msg, wp, lp);
+        if (msg == WM_GETOBJECT)
+            return a->accessibilityObject(w, wp, lp);
+        if (msg == WM_DESTROY)
+            a->disconnectAccessibility(w);
 #ifdef VMD_TESTING
-        if (msg == WM_APP + 45) { a->printCanvas(); return 0; }
+        if (msg == WM_APP + 45) {
+            a->printCanvas();
+            return 0;
+        }
         if (msg == WM_WINDOWPOSCHANGED) {
             auto &position = *(WINDOWPOS *)lp;
             if (!(position.flags & SWP_NOMOVE) || !(position.flags & SWP_NOSIZE))
@@ -632,7 +651,7 @@ struct App {
                 return TRUE;
             }
         }
-        if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)
+        if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL || msg == WM_XBUTTONUP)
             return a->message(msg, wp, lp);
         if (msg == WM_CONTEXTMENU)
             return a->message(msg, wp, lp);
@@ -863,62 +882,11 @@ struct App {
         maxWidth = 0;
     }
     double estimate(const Block &b) {
-        float size = (b.kind == Kind::Heading ? (b.level == 1   ? 34.f
-                                                 : b.level == 2 ? 27.f
-                                                                : 22.f)
-                      : b.kind == Kind::Code  ? 14.f
-                                              : 16.f) *
-                     zoom;
-        if (b.kind == Kind::Rule)
-            return 24 * zoom;
-        if (b.kind == Kind::Image)
-            return 190 * zoom;
-        double lines = 1;
-        auto &s = text();
-        if (source || b.kind == Kind::Code) {
-            lines = (double)std::count(s.begin() + b.start, s.begin() + b.start + b.length, L'\n');
-            if (!b.length || s[b.start + b.length - 1] != L'\n')
-                ++lines;
-            lines = std::max(1., lines);
-        } else
-            lines = std::max(
-                1., std::ceil(b.length * size * .48 / std::max(80.f, contentWidth() - b.indent * 20)));
-        return lines * size * 1.48 + (source ? 0 : 16 * zoom);
+        if (!source && b.kind == Kind::Code && codeView.collapsed(b))
+            return b.continuation ? 0 : 56 * zoom;
+        return geometry.estimate(b, text());
     }
-    void resetLayout(bool keep = true) {
-        queueFindMarkers();
-        codeButtons.clear();
-        pressedCode = copiedCode = SIZE_MAX;
-        KillTimer(hwnd, 19);
-        hoverLink(L"");
-        stopScrolling();
-        double ratio = heights.total() > 0 ? scroll / heights.total() : 0;
-        clearLayouts();
-        if (!doc) {
-            heights.reset(0);
-            scroll = 0;
-            horizontal = 0;
-            invalidate();
-            return;
-        }
-        auto &bs = blocks();
-        heights.reset(bs.size());
-        // Build the Fenwick index in linear time; later measured-height updates stay logarithmic.
-        for (size_t i = 0; i < bs.size(); ++i) {
-            heights.values[i] = estimate(bs[i]);
-            heights.tree[i + 1] += heights.values[i];
-            size_t parent = (i + 1) + ((i + 1) & (~(i + 1) + 1));
-            if (parent < heights.tree.size())
-                heights.tree[parent] += heights.tree[i + 1];
-        }
-        if (keep)
-            scroll = ratio * heights.total();
-        else
-            scroll = 0;
-        horizontal = 0;
-        bars();
-        invalidate();
-    }
+    void resetLayout(bool keep = true, const Document *previous = nullptr, Heights *prepared = nullptr);
     void evict(size_t current) {
         if (cacheCost <= 32 * 1024 * 1024 && cache.size() <= 256)
             return;
@@ -1028,6 +996,13 @@ struct App {
         float available = std::max(depth ? 20 * zoom : 80.f, containerWidth - indent),
               padding = (!source && b.kind == Kind::Code) ? 14 * zoom : 0;
         out.left = indent;
+        bool code = index != SIZE_MAX && !source && b.kind == Kind::Code;
+        if (code && codeView.collapsed(b)) {
+            out.height = b.continuation ? 0 : 56 * zoom;
+            out.width = containerWidth;
+            return out;
+        }
+        float gutter = code && prefs.numberCode ? std::min(62.f * zoom, available * .28f) : 0;
         float topPadding = b.continuation ? 0 : padding;
         // A separate compact header keeps copy controls clear of selectable code.
         if (!source && b.kind == Kind::Code && !b.continuation)
@@ -1093,8 +1068,8 @@ struct App {
                 D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
                 if (SUCCEEDED(drawingTarget()->CreateBitmap(D2D1::SizeU(image->width, image->height),
-                                                   image->pixels.data(), image->width * 4, props,
-                                                   &out.bitmap))) {
+                                                            image->pixels.data(), image->width * 4, props,
+                                                            &out.bitmap))) {
                     float shift = b.align == 2 ? (available - w) / 2 : b.align == 3 ? available - w : 0;
                     out.left += shift;
                     out.width = out.left + w;
@@ -1124,7 +1099,7 @@ struct App {
                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, font, L"", &format);
                 if (FAILED(hr))
                     throw std::runtime_error("Text format unavailable");
-                bool nowrap = source || b.kind == Kind::Code;
+                bool nowrap = source || (b.kind == Kind::Code && !prefs.wrapCode);
                 format->SetWordWrapping(nowrap ? DWRITE_WORD_WRAPPING_NO_WRAP : DWRITE_WORD_WRAPPING_WRAP);
                 float lineHeight = informationView && !mono ? 1.65f : 1.5f;
                 format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, font * lineHeight, font * 1.16f);
@@ -1206,8 +1181,27 @@ struct App {
                                 0, 3 * zoom, 0, {range.startPosition + range.length - 1, 1});
                     }
                 }
+                if (!source && b.image && b.image->icons) {
+                    for (auto &icon : *b.image->icons) {
+                        if (icon.start < start || icon.start + icon.length > start + count)
+                            continue;
+                        auto child = nativeLayout(icon, w, SIZE_MAX, depth + 1);
+                        out.imagePending |= child.imagePending;
+                        if (!child.bitmap)
+                            continue;
+                        float iconHeight = child.height - 18 * zoom;
+                        auto space = Microsoft::WRL::Make<IconSpace>(child.width, iconHeight);
+                        if (space && SUCCEEDED(p.layout->SetInlineObject(
+                                         space.Get(), {icon.start - start, icon.length}))) {
+                            p.icons.push_back({std::move(child.bitmap), icon.start - start, iconHeight});
+                            out.cost += child.cost + sizeof(InlineIcon);
+                        }
+                    }
+                }
                 DWRITE_TEXT_METRICS m{};
                 p.layout->GetMetrics(&m);
+                for (auto &icon : p.icons)
+                    icon.position(*p.layout.Get());
                 for (auto range : inlineCodeRanges) {
                     UINT32 metricsCount = 0;
                     p.layout->HitTestTextRange(range.startPosition, range.length, 0, 0, nullptr, 0,
@@ -1253,8 +1247,11 @@ struct App {
                 unsigned columns = b.table ? b.table->columns : (unsigned)b.cells.size();
                 float rowWidth;
                 std::vector<float> columnOffsets;
-                if (b.table) {
-                    columnOffsets = tableColumnOffsets(*b.table, available, zoom);
+                if (b.markdownTable)
+                    columnOffsets = markdownColumnOffsets(*doc, b, available, zoom);
+                if (b.table || !columnOffsets.empty()) {
+                    if (b.table)
+                        columnOffsets = tableColumnOffsets(*b.table, available, zoom);
                     rowWidth = columnOffsets.back();
                     for (auto &x : columnOffsets)
                         x += indent;
@@ -1419,8 +1416,15 @@ struct App {
                     out.tableBorders.push_back(D2D1::RectF(indent, 0, indent + rowWidth, out.height));
                 }
                 out.width = indent + rowWidth;
-            } else
-                make(b.start, b.length, indent + padding, available - 2 * padding, b.align);
+            } else {
+                make(b.start, b.length, indent + padding + gutter, available - 2 * padding - gutter, b.align);
+                if (gutter && !out.parts.empty()) {
+                    out.numberX = indent + padding;
+                    out.lineNumbers =
+                        CodeView::lineNumbers(write.Get(), out.parts.front().layout.Get(), text(), b,
+                                              std::max(1.f, gutter - 12 * zoom), font);
+                }
+            }
             if (!source && b.kind == Kind::Heading && b.level <= 2 && !out.parts.empty())
                 out.parts.back().headingDividerWidth = available;
             if (!source && b.kind == Kind::Code) {
@@ -1636,7 +1640,7 @@ struct App {
                     for (auto &run : b.runs)
                         if (!run.link.empty() && run.start <= p.start &&
                             run.start + run.length >= p.start + p.length)
-                            return run.link;
+                            return std::wstring(run.link);
                 continue;
             }
             p.layout->HitTestPoint(x - documentLeft() - p.x,
@@ -1647,16 +1651,44 @@ struct App {
             auto position = p.start + m.textPosition;
             for (auto &r : b.runs)
                 if (position >= r.start && position < r.start + r.length && !r.link.empty())
-                    return r.link;
+                    return std::wstring(r.link);
         }
         return {};
     }
-    size_t codeButtonAt(float x, float y) const {
+    uint32_t taskAt(float x, float y) {
+        if (!editor || !editor->canToggleTask() || source || !doc || doc != editor->previewDocument() ||
+            informationView || x < 0 || x >= width || y < top || y >= height - bottom ||
+            heights.values.empty())
+            return UINT32_MAX;
+        auto index = heights.find(scroll + y - top);
+        auto &b = blocks()[index];
+        if (!b.task)
+            return UINT32_MAX;
+        auto &tasks = doc->tasks;
+        auto it = std::lower_bound(tasks.begin(), tasks.end(), b.start,
+                                   [](const TaskAnchor &t, uint32_t pos) { return t.rendered < pos; });
+        if (it == tasks.end() || it->rendered != b.start)
+            return UINT32_MAX;
+        for (auto &p : layout(index).parts) {
+            if (!p.layout || p.start != b.start)
+                continue;
+            FLOAT leftX, topY;
+            DWRITE_HIT_TEST_METRICS box{};
+            if (SUCCEEDED(p.layout->HitTestTextPosition(0, FALSE, &leftX, &topY, &box))) {
+                float dx = x - documentLeft() - p.x - box.left;
+                float dy = y - top - (float)(heights.before(index) - scroll) - p.y - box.top;
+                if (dx >= -3 * zoom && dx <= box.width + 3 * zoom && dy >= 0 && dy <= box.height)
+                    return it->source;
+            }
+        }
+        return UINT32_MAX;
+    }
+    size_t codeButtonAt(float x, float y, bool fold = false) const {
         if (source || !doc || codeButtonScroll != scroll || codeButtonHorizontal != horizontal || x < 0 ||
             x >= width || y < top || y >= height - bottom)
             return SIZE_MAX;
         for (auto &button : codeButtons) {
-            auto r = button.bounds;
+            auto r = fold ? button.fold : button.bounds;
             if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
                 return button.block;
         }
@@ -1675,14 +1707,19 @@ struct App {
         bool textArea = doc && x >= 0 && x < width && y >= top && y < height - bottom;
         if (scrollDrag || scrollbarAt(x, y) || !textArea)
             return LoadCursorW(nullptr, IDC_ARROW);
-        return LoadCursorW(nullptr,
-                           codeButtonAt(x, y) != SIZE_MAX || !linkAt(x, y).empty() ? IDC_HAND : IDC_IBEAM);
+        return LoadCursorW(nullptr, codeButtonAt(x, y) != SIZE_MAX || codeButtonAt(x, y, true) != SIZE_MAX ||
+                                            taskAt(x, y) != UINT32_MAX || !linkAt(x, y).empty()
+                                        ? IDC_HAND
+                                        : IDC_IBEAM);
     }
     void drawScrollbars(const Palette &colors) {
         if (heights.total() > height - top - bottom) {
             if (searching && !editorSearch()) {
-                for (auto y : findMarkers) fill(D2D1::RectF(width, y, width + 12, y + 2 / scale()), rgb(0xe7b54b));
-                if (activeFindMarker >= 0) fill(D2D1::RectF(width, activeFindMarker, width + 12, activeFindMarker + 3 / scale()), rgb(0xe79632));
+                for (auto y : findMarkers)
+                    fill(D2D1::RectF(width, y, width + 12, y + 2 / scale()), rgb(0xe7b54b));
+                if (activeFindMarker >= 0)
+                    fill(D2D1::RectF(width, activeFindMarker, width + 12, activeFindMarker + 3 / scale()),
+                         rgb(0xe79632));
             }
             auto r = verticalThumb();
             fill(r, scrollDrag == 1 ? colors.accent : colors.muted, 3);
@@ -1726,25 +1763,30 @@ struct App {
     }
     ID2D1RenderTarget *drawingTarget() {
 #ifdef VMD_TESTING
-        if (captureTarget) return captureTarget.Get();
+        if (captureTarget)
+            return captureTarget.Get();
 #endif
         return target.Get();
     }
 #ifdef VMD_TESTING
     ComPtr<ID2D1DCRenderTarget> captureTarget;
     void printCanvas() {
-        if (!target || captureTarget || metricsFile.empty()) return;
-        RECT r; GetClientRect(canvas, &r);
+        if (!target || captureTarget || metricsFile.empty())
+            return;
+        RECT r;
+        GetClientRect(canvas, &r);
         BITMAPINFO info{};
         info.bmiHeader = {sizeof(BITMAPINFOHEADER), r.right, -r.bottom, 1, 32, BI_RGB};
         void *pixels = nullptr;
         HDC dc = CreateCompatibleDC(nullptr);
         HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
         auto previous = SelectObject(dc, bitmap);
-        auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        auto props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpi, dpi);
         HRESULT captured = d2d->CreateDCRenderTarget(&props, &captureTarget);
-        if (SUCCEEDED(captured)) captured = captureTarget->BindDC(dc, &r);
+        if (SUCCEEDED(captured))
+            captured = captureTarget->BindDC(dc, &r);
         if (SUCCEEDED(captured)) {
             auto oldBrush = brush;
             clearLayouts();
@@ -1785,11 +1827,18 @@ struct App {
         codeButtonHorizontal = horizontal;
         std::array<ComPtr<ID2D1SolidColorBrush>, 5> syntaxBrushes;
         const unsigned darkSyntax[] = {0xc5a5ff, 0xa8d8a0, 0x93a18c, 0xf0be88, 0x8cd5ef};
+        const unsigned darkAlerts[] = {0, 0x7dbaff, 0x6fd89b, 0xcda2ff, 0xf3c362, 0xff9189};
+        const unsigned lightAlerts[] = {0, 0x155ecc, 0x14703b, 0x7542bf, 0x915300, 0xbb292a};
+        auto alertColor = [&](Alert type) {
+            return contrastMode || type == Alert::None
+                       ? colors.accent
+                       : rgb((dark ? darkAlerts : lightAlerts)[(unsigned)type]);
+        };
         const unsigned lightSyntax[] = {0x7436a8, 0x256330, 0x5c6b52, 0x955014, 0x176480};
         paintedDocument = false;
         if (doc && !blocks().empty()) {
             drawingTarget()->PushAxisAlignedClip(D2D1::RectF(0, top, width, height - bottom),
-                                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             try {
                 size_t i = heights.find(scroll);
                 double y = top + heights.before(i) - scroll;
@@ -1802,16 +1851,23 @@ struct App {
                 for (; i < blocks().size() && y < height - bottom; ++i) {
                     auto &b = blocks()[i];
                     auto &l = layout(i);
+                    if (!l.height)
+                        continue;
                     float x = documentLeft();
                     if (y + l.height >= top) {
                         paintedDocument = true;
                         if (!source && !l.plain && b.kind == Kind::Code)
                             fill(blockBounds(i, l, (float)y), colors.code,
                                  b.continuation || codeContinues(i) ? 0.f : 8.f);
+                        if (l.lineNumbers) {
+                            colour(colors.muted);
+                            drawingTarget()->DrawTextLayout({x + l.numberX, (float)y + l.parts.front().y},
+                                                            l.lineNumbers.Get(), brush.Get());
+                        }
                         if (b.quote && !source && !l.plain)
                             line(x + b.quote * 18 * zoom - 10 * zoom, (float)y,
                                  x + b.quote * 18 * zoom - 10 * zoom, (float)y + l.height - 12 * zoom,
-                                 colors.accent, 3);
+                                 alertColor(b.alert), 3);
                         if (!l.plain && b.kind == Kind::Table && !b.table) {
                             auto bounds = blockBounds(i, l, (float)y);
                             float rowBottom = (float)y + l.height - l.tableGap;
@@ -1831,7 +1887,8 @@ struct App {
                             else {
                                 bounds.bottom = bounds.top + 48 * zoom;
                                 fill(bounds, colors.code, 6);
-                                drawingTarget()->PushAxisAlignedClip(bounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                drawingTarget()->PushAxisAlignedClip(bounds,
+                                                                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                                 label(b.length ? std::wstring_view(text()).substr(b.start, b.length)
                                                : L"Image",
                                       imageLabelBounds(bounds), colors.muted, 14 * zoom);
@@ -1855,9 +1912,9 @@ struct App {
                         }
                         for (auto &p : l.parts) {
                             if (p.bitmap) {
-                                drawingTarget()->DrawBitmap(p.bitmap.Get(),
-                                                   D2D1::RectF(x + p.x, (float)y + p.y, x + p.x + p.width,
-                                                               (float)y + p.y + p.height));
+                                drawingTarget()->DrawBitmap(
+                                    p.bitmap.Get(), D2D1::RectF(x + p.x, (float)y + p.y, x + p.x + p.width,
+                                                                (float)y + p.y + p.height));
                                 continue;
                             }
                             if (!p.layout) {
@@ -1880,34 +1937,44 @@ struct App {
                                 cap.bottom += py;
                                 fill(cap, colors.panel, 3 * zoom);
                                 colour(colors.border);
-                                drawingTarget()->DrawRoundedRectangle(D2D1::RoundedRect(cap, 3 * zoom, 3 * zoom),
-                                                             brush.Get(), zoom);
+                                drawingTarget()->DrawRoundedRectangle(
+                                    D2D1::RoundedRect(cap, 3 * zoom, 3 * zoom), brush.Get(), zoom);
                             }
                             if (searching && !editorSearch() && matchIndex) {
-                                auto &hits = matchIndex->offsets;
                                 BOOL trailing, inside;
                                 DWRITE_HIT_TEST_METRICS first{}, last{};
-                                p.layout->HitTestPoint(std::max(0.f, -px), std::max(0.f, top - py), &trailing, &inside, &first);
-                                p.layout->HitTestPoint(std::max(0.f, width - px), std::max(0.f, height - bottom - py), &trailing, &inside, &last);
-                                uint32_t visibleFrom = p.start + std::min(first.textPosition, last.textPosition);
-                                uint32_t visibleTo = p.start + std::max(first.textPosition + first.length, last.textPosition + last.length);
-                                auto it = std::lower_bound(hits.begin(), hits.end(), visibleFrom >= matchIndex->length ? visibleFrom - matchIndex->length + 1 : 0);
-                                for (; it != hits.end() && *it < visibleTo; ++it)
-                                    drawSelection(p, px, py, *it, *it + matchIndex->length, rgb(0xe7b54b, .30f));
+                                p.layout->HitTestPoint(std::max(0.f, -px), std::max(0.f, top - py), &trailing,
+                                                       &inside, &first);
+                                p.layout->HitTestPoint(std::max(0.f, width - px),
+                                                       std::max(0.f, height - bottom - py), &trailing,
+                                                       &inside, &last);
+                                uint32_t visibleFrom =
+                                    p.start + std::min(first.textPosition, last.textPosition);
+                                uint32_t visibleTo = p.start + std::max(first.textPosition + first.length,
+                                                                        last.textPosition + last.length);
+                                matchIndex->visible(visibleFrom, visibleTo, [&](uint32_t a, uint32_t b) {
+                                    drawSelection(p, px, py, a, b,
+                                                  contrastMode ? colors.selection : rgb(0xe7b54b, .30f));
+                                });
                             }
                             if (searchMatch && !editorSearch())
-                                drawSelection(p, px, py, anchor, caret, rgb(0xe79632, .65f));
+                                drawSelection(p, px, py, anchor, caret,
+                                              contrastMode ? colors.selection : rgb(0xe79632, .65f));
                             if (anchor != caret && !searchMatch)
                                 drawSelection(p, px, py, std::min(anchor, caret), std::max(anchor, caret),
                                               colors.selection);
-                            colour(colors.fg);
+                            colour(b.alertTitle ? alertColor(b.alert) : colors.fg);
+                            bool hasEffects = false;
                             if (!source && !l.plain) {
                                 for (auto token : p.codeTokens) {
+                                    if (contrastMode)
+                                        break;
                                     auto slot = (size_t)token.color;
                                     if (!syntaxBrushes[slot])
                                         drawingTarget()->CreateSolidColorBrush(
                                             rgb(dark ? darkSyntax[slot] : lightSyntax[slot]),
                                             &syntaxBrushes[slot]);
+                                    hasEffects = true;
                                     p.layout->SetDrawingEffect(syntaxBrushes[slot].Get(),
                                                                {token.start, token.length});
                                 }
@@ -1918,13 +1985,18 @@ struct App {
                                         continue;
                                     if (!linkBrush)
                                         drawingTarget()->CreateSolidColorBrush(colors.accent, &linkBrush);
+                                    hasEffects = true;
                                     p.layout->SetDrawingEffect(linkBrush.Get(),
                                                                {begin - p.start, end - begin});
                                 }
                             }
                             drawingTarget()->DrawTextLayout({px, py}, p.layout.Get(), brush.Get(),
-                                                   D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                            p.layout->SetDrawingEffect(nullptr, {0, p.length});
+                                                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                            // Only layouts that borrowed target-specific brushes need a reset.
+                            if (hasEffects)
+                                p.layout->SetDrawingEffect(nullptr, {0, p.length});
+                            for (auto &icon : p.icons)
+                                icon.draw(*drawingTarget(), px, py);
                             if (p.headingDividerWidth > 0) {
                                 float dividerY = py + p.height + 6 * zoom;
                                 line(px, dividerY, px + p.headingDividerWidth, dividerY, colors.border);
@@ -1937,7 +2009,26 @@ struct App {
                         float right = std::min(bounds.right, width - 8) - 8 * zoom;
                         auto r =
                             D2D1::RectF(right - 30 * zoom, (float)y + 6 * zoom, right, (float)y + 36 * zoom);
-                        codeButtons.push_back({i, r});
+                        auto fold =
+                            D2D1::RectF(bounds.left + 5 * zoom, r.top, bounds.left + 35 * zoom, r.bottom);
+                        bool folded = codeView.collapsed(b);
+                        if (fold.right + 4 * zoom < r.left) {
+                            auto cx = fold.left + 15 * zoom, cy = fold.top + 15 * zoom;
+                            bool over = codePointerX >= fold.left && codePointerX <= fold.right &&
+                                        codePointerY >= fold.top && codePointerY <= fold.bottom;
+                            if (over)
+                                fill(fold, colors.border, 5 * zoom);
+                            auto c = over ? colors.accent : colors.muted;
+                            if (folded) {
+                                line(cx - 2 * zoom, cy - 5 * zoom, cx + 3 * zoom, cy, c, 1.6f * zoom);
+                                line(cx + 3 * zoom, cy, cx - 2 * zoom, cy + 5 * zoom, c, 1.6f * zoom);
+                            } else {
+                                line(cx - 5 * zoom, cy - 2 * zoom, cx, cy + 3 * zoom, c, 1.6f * zoom);
+                                line(cx, cy + 3 * zoom, cx + 5 * zoom, cy - 2 * zoom, c, 1.6f * zoom);
+                            }
+                        } else
+                            fold = D2D1::RectF(-1, -1, -1, -1);
+                        codeButtons.push_back({i, r, fold});
                         bool hovered = codeButtonAt(codePointerX, codePointerY) == i;
                         fill(r, hovered ? colors.border : colors.panel, 5 * zoom);
                         colour(colors.muted);
@@ -1959,11 +2050,15 @@ struct App {
                             label(copied ? L"Copied!" : L"Copy code to clipboard",
                                   D2D1::RectF(tip.left + 8 * zoom, tip.top + 7 * zoom, tip.right, tip.bottom),
                                   colors.fg, 12 * zoom);
-                        } else if (b.language) {
-                            label(*b.language,
-                                  D2D1::RectF(bounds.left + 14 * zoom, r.top + 7 * zoom, r.left - 6 * zoom,
-                                              r.bottom),
-                                  colors.muted, 12 * zoom);
+                        } else if ((b.language || folded) && fold.right > 0) {
+                            std::wstring_view caption = b.language ? std::wstring_view(*b.language) : L"Code";
+                            auto labelBounds = D2D1::RectF(fold.right + 2 * zoom, r.top + 7 * zoom,
+                                                           r.left - 6 * zoom, r.bottom);
+                            if (folded)
+                                label(std::wstring(caption) + L" · collapsed", labelBounds, colors.muted,
+                                      12 * zoom);
+                            else
+                                label(caption, labelBounds, colors.muted, 12 * zoom);
                         }
                     }
                     y += l.height;
@@ -1995,8 +2090,8 @@ struct App {
             format->SetTrimming(&trimming, ellipsis.Get());
             colour(colors.fg);
             drawingTarget()->DrawTextW(hoveredLink.data(), (UINT32)hoveredLink.size(), format.Get(),
-                              D2D1::RectF(8, height - bottom - 25, right - 8, height - bottom - 3),
-                              brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                       D2D1::RectF(8, height - bottom - 25, right - 8, height - bottom - 3),
+                                       brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         drawScrollbars(colors);
         return drawingTarget()->EndDraw();
@@ -2033,13 +2128,17 @@ struct App {
                 std::ofstream out(std::filesystem::path(metricsFile), std::ios::app);
                 out << "{\"edit_preview_painted\":true,\"source\":" << source
                     << ",\"first_kind\":" << (int)doc->blocks.front().kind
-                    << ",\"source_units\":" << doc->source.size() << ",\"live\":" << editor->isLive()
-                    << ",\"source_focus\":" << editor->sourceFocused()
-                    << ",\"code_blocks\":" << std::count_if(doc->blocks.begin(), doc->blocks.end(),
-                           [](const auto &b) { return b.kind == Kind::Code; })
-                    << ",\"full_width_code_blocks\":" << std::count_if(cache.begin(), cache.end(),
-                           [&](const auto &item) { return doc->blocks[item.first].kind == Kind::Code &&
-                               !item.second.plain && item.second.width >= contentWidth() - .1f; })
+                    << ",\"source_units\":" << doc->source().size() << ",\"live\":" << editor->isLive()
+                    << ",\"source_focus\":" << editor->sourceFocused() << ",\"code_blocks\":"
+                    << std::count_if(doc->blocks.begin(), doc->blocks.end(),
+                                     [](const auto &b) { return b.kind == Kind::Code; })
+                    << ",\"full_width_code_blocks\":"
+                    << std::count_if(cache.begin(), cache.end(),
+                                     [&](const auto &item) {
+                                         return doc->blocks[item.first].kind == Kind::Code &&
+                                                !item.second.plain &&
+                                                item.second.width >= contentWidth() - .1f;
+                                     })
                     << ",\"code_buttons\":" << codeButtons.size() << "}\n";
             }
         }
@@ -2107,8 +2206,11 @@ struct App {
         }
 #endif
         EndPaint(canvas, &ps);
+        if (hasAccessibility())
+            notifyAccessibility();
 #ifdef VMD_TESTING
-        if (!editorSearch() && !metricsFile.empty() && searchMatch && paintedFindGeneration != findGeneration && SUCCEEDED(hr)) {
+        if (!editorSearch() && !metricsFile.empty() && searchMatch &&
+            paintedFindGeneration != findGeneration && SUCCEEDED(hr)) {
             paintedFindGeneration = findGeneration;
             std::ofstream out(std::filesystem::path(metricsFile), std::ios::app);
             out << "{\"search_match_paint_ms\":"
@@ -2165,7 +2267,7 @@ struct App {
             << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - openStarted)
                    .count()
             << ",\"read_ms\":" << doc->readMs << ",\"parse_ms\":" << doc->parseMs
-            << ",\"blocks\":" << doc->blocks.size() << ",\"characters\":" << doc->source.size()
+            << ",\"blocks\":" << doc->blocks.size() << ",\"characters\":" << doc->source().size()
             << ",\"peak_working_set_bytes\":" << memory.PeakWorkingSetSize
             << ",\"loading_heartbeat_samples\":" << loadingHeartbeatSamples
             << ",\"loading_heartbeat_max_ms\":" << loadingHeartbeatMaxMs << ",\"startup_phases_ms\":{";
@@ -2346,15 +2448,15 @@ struct App {
             auto dc = CreateCompatibleDC(screen);
             auto bitmap = CreateCompatibleBitmap(screen, bounds.right, bounds.bottom);
             auto oldBitmap = SelectObject(dc, bitmap);
-            auto background = CreateSolidBrush(app->dark ? RGB(28, 34, 45) : RGB(255, 255, 255));
+            auto background = CreateSolidBrush(nativeColors(app->dark).panel);
             FillRect(dc, &bounds, background);
             DeleteObject(background);
-            auto border = CreateSolidBrush(app->dark ? RGB(48, 58, 73) : RGB(220, 226, 235));
+            auto border = CreateSolidBrush(nativeColors(app->dark).border);
             FrameRect(dc, &bounds, border);
             DeleteObject(border);
             auto oldFont = SelectObject(dc, app->uiFont);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, app->dark ? RGB(229, 233, 240) : RGB(32, 41, 56));
+            SetTextColor(dc, nativeColors(app->dark).text);
             auto s = app->scale();
             RECT title{(LONG)(16 * s), (LONG)(14 * s), bounds.right - (LONG)(16 * s), (LONG)(38 * s)};
             bool change = window == app->changePanel;
@@ -2405,7 +2507,7 @@ struct App {
         for (size_t i = 0; i < associationButtons.size(); ++i)
             associationButtons[i] = createNoticeButton(associationPanel, ids[i], names[i]);
         positionNotice(associationPanel, false);
-        associationDeferred = IsWindowVisible(changePanel);
+        associationDeferred = editor || IsWindowVisible(changePanel);
         if (!associationDeferred)
             ShowWindow(associationPanel, SW_SHOWNOACTIVATE);
         VMD_TEST_ONLY(associationTrace(previousFocus == GetFocus() ? "notice_focus_preserved"
@@ -2425,6 +2527,10 @@ struct App {
         return changePanel && IsChild(changePanel, GetFocus());
     }
     void presentFileChange() {
+        if (editor && IsWindowVisible(associationPanel)) {
+            associationDeferred = true;
+            ShowWindow(associationPanel, SW_HIDE);
+        }
         bool show =
             changePending && !loading && !informationView && (!editor || editor->path() == watchedPath);
         // Let the user finish a keyboard action on the default-app notice first.
@@ -2439,7 +2545,7 @@ struct App {
                 }
                 ShowWindow(changePanel, SW_HIDE);
             }
-            if (associationDeferred) {
+            if (associationDeferred && !editor && !informationView) {
                 associationDeferred = false;
                 ShowWindow(associationPanel, SW_SHOWNOACTIVATE);
             }
@@ -2462,9 +2568,7 @@ struct App {
         }
     }
     void watchFile(const std::filesystem::path &path, FileStamp stamp = {}) {
-        ++watchEpoch;
-        if (watchedPath != path)
-            fileProbe.reset();
+        fileWatch.reset();
         watchedPath = path;
         watchedStamp = observedStamp = stamp;
         changePending = false;
@@ -2476,10 +2580,10 @@ struct App {
             SetTimer(hwnd, 25, 1500, nullptr);
     }
     void pollFileChange() {
-        if (fileProbe && fileProbe->done.load(std::memory_order_acquire)) {
-            auto result = std::move(fileProbe);
-            if (!loading && result->epoch == watchEpoch && result->stamp != observedStamp) {
-                observedStamp = result->stamp;
+        if (!loading && !watchedPath.empty()) {
+            auto stamp = fileWatch.poll(watchedPath);
+            if (stamp && *stamp != observedStamp) {
+                observedStamp = *stamp;
                 changePending = observedStamp != watchedStamp;
                 changeError.clear();
                 if (editor)
@@ -2488,15 +2592,6 @@ struct App {
             }
         }
         presentFileChange();
-        if (loading || watchedPath.empty() || fileProbe)
-            return;
-        auto result = std::make_shared<FileProbe>();
-        result->epoch = watchEpoch;
-        std::thread([result, path = watchedPath] {
-            result->stamp = fileStamp(path);
-            result->done.store(true, std::memory_order_release);
-        }).detach();
-        fileProbe = std::move(result);
     }
     void reloadChangedFile() {
         if (!IsWindowVisible(changePanel) || !IsWindowEnabled(hwnd) || loading || informationView ||
@@ -2511,12 +2606,92 @@ struct App {
     void reloadReaderFile() {
         if (editor || watchedPath.empty() || !IsWindowEnabled(hwnd) || loading || informationView)
             return;
-        RestartView view;
-        view.block = heights.values.empty() ? 0 : heights.find(scroll);
-        view.within = heights.values.empty() ? 0 : scroll - heights.before((size_t)view.block);
-        view.horizontal = horizontal;
-        view.source = source;
-        open(watchedPath, false, view);
+        open(watchedPath, false, readingMark());
+    }
+    ReadingMark readingMark() {
+        ReadingMark where;
+        where.horizontal = horizontal;
+        where.source = source;
+        if (doc && !heights.values.empty()) {
+            where.block = heights.find(scroll);
+            where.within = scroll - heights.before(where.block);
+            where.capture(blocks(), text());
+        }
+        return where;
+    }
+    bool canNavigate() const {
+        return doc && !editor && !informationView && !loading;
+    }
+    void remember() {
+        if (canNavigate())
+            history.remember(readingMark());
+    }
+    void navigate(bool forward) {
+        if (!canNavigate() || !history.available(forward))
+            return;
+        auto mark = history.step(forward, readingMark());
+        if (!mark)
+            return;
+        stopScrolling();
+        if (searching)
+            closeSearch();
+        if (source != mark->source)
+            toggleSource();
+        if (blocks().empty())
+            return;
+        // Exact position is normally unchanged. Bound any adjustment after
+        // edits to a small neighborhood for interactive back and forward.
+        auto index = mark->resolve(blocks(), text(), nullptr, 4096);
+        if (device())
+            layout(index);
+        scroll = heights.before(index) + std::min(mark->within, (double)heights.values[index]);
+        horizontal = mark->horizontal;
+        searchMatch = false;
+        anchor = caret = blocks()[index].start;
+        bars();
+        invalidate();
+    }
+    void showOutline() {
+        if (editor && !informationView) {
+            editor->command(52);
+            return;
+        }
+        if (!canNavigate() || doc->plainSource)
+            return;
+        auto snapshot = doc;
+        const auto &headings = outlineIndex.get(snapshot);
+        if (headings.empty()) {
+            themedMessageBox(hwnd, L"This document has no headings.", L"Document outline", MB_OK);
+            return;
+        }
+        size_t current = 0;
+        if (!source && !heights.values.empty()) {
+            auto pos = blocks()[heights.find(scroll)].start;
+            auto next = std::upper_bound(headings.begin(), headings.end(), pos,
+                                         [](uint32_t p, const Block *b) { return p < b->start; });
+            if (next != headings.begin())
+                current = (size_t)(next - headings.begin() - 1);
+        }
+        auto choice = chooseItem(
+            hwnd, L"Document outline", L"Go to", headings.size(),
+            [&](size_t i) {
+                auto &b = *headings[i];
+                auto label = std::wstring_view(snapshot->text).substr(b.start, b.length);
+                return PickerItem{
+                    label.empty() ? std::wstring_view(L"Untitled heading") : label, {}, b.level};
+            },
+            current);
+        if (!choice || doc != snapshot || !canNavigate())
+            return;
+        auto position = headings[*choice]->start;
+        if (searching)
+            closeSearch();
+        remember();
+        if (source)
+            toggleSource();
+        anchor = caret = position;
+        jump(position);
+        invalidate();
     }
     void zoomVisibility() {
         bool visible = showControls && zoomExpanded;
@@ -2583,12 +2758,14 @@ struct App {
         if (searching) {
             std::vector<HWND> controls{search};
             for (auto control : {findButtons[3], findButtons[0], findButtons[1], findButtons[2]})
-                if (IsWindowVisible(control) && IsWindowEnabled(control)) controls.push_back(control);
+                if (IsWindowVisible(control) && IsWindowEnabled(control))
+                    controls.push_back(control);
             if (IsWindowVisible(changePanel))
                 controls.insert(controls.end(), changeButtons.begin(), changeButtons.end());
             auto found = std::find(controls.begin(), controls.end(), current);
             if (!current || found != controls.end()) {
-                if (!current) return reverse ? controls.back() : controls.front();
+                if (!current)
+                    return reverse ? controls.back() : controls.front();
                 auto i = (size_t)(found - controls.begin());
                 return controls[(i + controls.size() + (reverse ? -1 : 1)) % controls.size()];
             }
@@ -2658,13 +2835,12 @@ struct App {
         GetWindowRect(canvas, &current);
         MapWindowPoints(nullptr, hwnd, (POINT *)&current, 2);
         if (!EqualRect(&current, &bounds))
-            SetWindowPos(canvas, nullptr, bounds.left, bounds.top,
-                         std::max(1L, bounds.right - bounds.left),
+            SetWindowPos(canvas, nullptr, bounds.left, bounds.top, std::max(1L, bounds.right - bounds.left),
                          std::max(1L, bounds.bottom - bounds.top),
                          SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW | SWP_NOCOPYBITS);
         if (target) {
             auto size = D2D1::SizeU(std::max(1L, bounds.right - bounds.left),
-                                  std::max(1L, bounds.bottom - bounds.top));
+                                    std::max(1L, bounds.bottom - bounds.top));
             auto currentSize = target->GetPixelSize();
             if (currentSize.width != size.width || currentSize.height != size.height)
                 target->Resize(size);
@@ -2707,30 +2883,45 @@ struct App {
             MoveWindow(backButton, (int)(20 * scale()), (int)(20 * scale()), (int)(34 * scale()),
                        (int)(34 * scale()), TRUE);
     }
-    bool editorSearch() const { return editor && !informationView; }
-    float searchActionsWidth() const { return editorSearch() ? 128.f : 96.f; }
-    float searchCountWidth() const { return 116.f; }
+    bool editorSearch() const {
+        return editor && !informationView;
+    }
+    float searchActionsWidth() const {
+        return editorSearch() ? 128.f : 96.f;
+    }
+    float searchCountWidth() const {
+        return 116.f;
+    }
     bool searchSecondRow() const {
         return searching && chromeWidth - (fullscreen ? 7 : 6) * 38 - 68 <
                                 120 + 24 + searchCountWidth() + searchActionsWidth();
     }
-    float headerBottom() const { return searchSecondRow() ? 118.f : 78.f; }
-    float searchY() const { return searchSecondRow() ? 70.f : 20.f; }
+    float headerBottom() const {
+        return searchSecondRow() ? 118.f : 78.f;
+    }
+    float searchY() const {
+        return searchSecondRow() ? 70.f : 20.f;
+    }
     float searchBoxWidth() const {
         return std::max(100.f, chromeWidth - (searchSecondRow() ? 56.f : (fullscreen ? 7 : 6) * 38 + 68.f));
     }
-    bool showSearchHint() const { return false; }
+    bool showSearchHint() const {
+        return false;
+    }
     void positionSearch() {
-        if (!search) return;
+        if (!search)
+            return;
         HDC dc = GetDC(search);
         auto oldFont = SelectObject(dc, uiFont ? uiFont : GetStockObject(DEFAULT_GUI_FONT));
         TEXTMETRICW metrics{};
         GetTextMetricsW(dc, &metrics);
-        SelectObject(dc, oldFont); ReleaseDC(search, dc);
+        SelectObject(dc, oldFont);
+        ReleaseDC(search, dc);
         int fieldHeight = metrics.tmHeight + 2 * GetSystemMetricsForDpi(SM_CYBORDER, (UINT)dpi);
         float edge = 28 + searchBoxWidth() - searchActionsWidth();
         MoveWindow(search, (int)(36 * scale()), (int)((searchY() + 17) * scale()) - fieldHeight / 2,
-                   (int)(std::max(24.f, searchBoxWidth() - searchCountWidth() - searchActionsWidth() - 24) * scale()),
+                   (int)(std::max(24.f, searchBoxWidth() - searchCountWidth() - searchActionsWidth() - 24) *
+                         scale()),
                    fieldHeight, TRUE);
         for (size_t i = 0; i < findButtons.size(); ++i) {
             float x = edge + (i == 3 ? 0.f : (float)(i + (editorSearch() ? 1 : 0)) * 32);
@@ -2741,9 +2932,11 @@ struct App {
     }
     void updateFindControls() {
         for (size_t i = 0; i < findButtons.size(); ++i) {
-            ShowWindow(findButtons[i], showControls && searching && (i != 3 || editorSearch()) ? SW_SHOWNA : SW_HIDE);
+            ShowWindow(findButtons[i],
+                       showControls && searching && (i != 3 || editorSearch()) ? SW_SHOWNA : SW_HIDE);
             if (i < 2)
-                EnableWindow(findButtons[i], GetWindowTextLengthW(search) > 0 && (!countReady || searchTotal > 0));
+                EnableWindow(findButtons[i],
+                             GetWindowTextLengthW(search) > 0 && (!countReady || searchTotal > 0));
         }
     }
     void visibility(bool show) {
@@ -2783,8 +2976,8 @@ struct App {
             return;
         // System visual styles ignore TTM_SETTIP*COLOR; disable only for our tooltip.
         SetWindowTheme(tooltip, L"", L"");
-        SendMessageW(tooltip, TTM_SETTIPBKCOLOR, dark ? RGB(28, 34, 45) : RGB(255, 255, 255), 0);
-        SendMessageW(tooltip, TTM_SETTIPTEXTCOLOR, dark ? RGB(229, 233, 240) : RGB(32, 41, 56), 0);
+        SendMessageW(tooltip, TTM_SETTIPBKCOLOR, nativeColors(dark).panel, 0);
+        SendMessageW(tooltip, TTM_SETTIPTEXTCOLOR, nativeColors(dark).text, 0);
         SendMessageW(tooltip, WM_SETFONT, (WPARAM)uiFont, FALSE);
         SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, (LPARAM)(340 * scale()));
         RECT margins{(LONG)(8 * scale()), (LONG)(5 * scale()), (LONG)(8 * scale()), (LONG)(5 * scale())};
@@ -2793,7 +2986,12 @@ struct App {
     }
     void theme() {
         bool previousDark = dark;
+        refreshContrast();
         dark = prefs.theme < 0 ? systemDark() : prefs.theme == 1;
+        if (contrastMode) {
+            auto bg = systemColors.background;
+            dark = 299 * GetRValue(bg) + 587 * GetGValue(bg) + 114 * GetBValue(bg) < 128000;
+        }
         dialogDark = dark;
         if (previousDark != dark)
             clearLayouts();
@@ -2802,7 +3000,7 @@ struct App {
         themeTooltip();
         BOOL use = dark;
         DwmSetWindowAttribute(hwnd, 20, &use, sizeof(use));
-        COLORREF caption = dark ? RGB(16, 19, 25) : RGB(250, 251, 253);
+        COLORREF caption = nativeColors(dark).background;
         DwmSetWindowAttribute(hwnd, 35, &caption, sizeof(caption));
         for (auto b : buttons)
             InvalidateRect(b, nullptr, FALSE);
@@ -2812,7 +3010,8 @@ struct App {
             InvalidateRect(backButton, nullptr, FALSE);
         if (search)
             InvalidateRect(search, nullptr, FALSE);
-        for (auto button : findButtons) InvalidateRect(button, nullptr, FALSE);
+        for (auto button : findButtons)
+            InvalidateRect(button, nullptr, FALSE);
         if (changePanel) {
             InvalidateRect(changePanel, nullptr, FALSE);
             for (auto button : changeButtons)
@@ -2943,11 +3142,13 @@ struct App {
                                       L"Close Find (Esc)", L"Find options"};
         for (size_t i = 0; i < findButtons.size(); ++i) {
             findButtons[i] = CreateWindowExW(0, L"BUTTON", findNames[i], WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-                0, 0, 1, 1, hwnd, (HMENU)(INT_PTR)(202 + i), nullptr, nullptr);
+                                             0, 0, 1, 1, hwnd, (HMENU)(INT_PTR)(202 + i), nullptr, nullptr);
             SetWindowSubclass(findButtons[i], childProc, 1, (DWORD_PTR)this);
             TOOLINFOW tip{sizeof(tip)};
-            tip.uFlags = TTF_IDISHWND | TTF_SUBCLASS; tip.hwnd = hwnd;
-            tip.uId = (UINT_PTR)findButtons[i]; tip.lpszText = const_cast<wchar_t *>(findNames[i]);
+            tip.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            tip.hwnd = hwnd;
+            tip.uId = (UINT_PTR)findButtons[i];
+            tip.lpszText = const_cast<wchar_t *>(findNames[i]);
             SendMessageW(tooltip, TTM_ADDTOOLW, 0, (LPARAM)&tip);
         }
         backButton = CreateWindowExW(0, L"BUTTON", L"Back (Esc)", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0, 0,
@@ -3058,28 +3259,16 @@ struct App {
         if (GetOpenFileNameW(&dialog))
             open(path);
     }
-    void reap() {
-        for (auto i = workers.begin(); i != workers.end();) {
-            if (i->done->load()) {
-                i->thread.join();
-                i = workers.erase(i);
-            } else
-                ++i;
-        }
-    }
     void open(std::filesystem::path path, bool offerCreate = false,
-              std::optional<RestartView> reloadView = {}) {
+              std::optional<ReadingMark> reloadView = {}) {
         if (!leaveEdit([this, path] { open(path); }))
             return;
         cancelSearch();
         if (informationView)
             closeInformation();
-        for (auto &w : workers)
-            w.cancel->store(true);
-        reap();
         ++generation;
         loading = true;
-        ++watchEpoch;
+        fileWatch.reset();
         presentFileChange();
         SetTimer(hwnd, 5, 33, nullptr);
         notice.clear();
@@ -3090,61 +3279,77 @@ struct App {
 #endif
         pendingPath = path;
         invalidate();
-        auto cancel = std::make_shared<std::atomic_bool>(false),
-             done = std::make_shared<std::atomic_bool>(false);
-        auto gen = generation;
-        HWND destination = hwnd;
-        workers.reserve(workers.size() + 1);
         auto result = std::make_unique<LoadedDocument>();
+        result->generation = generation;
         result->offerCreate = offerCreate;
-        result->reloadView = reloadView;
+        result->reloadView = std::move(reloadView);
+        result->geometry = layoutSize();
+        result->geometry.source = false;
         auto restore = restartView;
         result->error = L"The document could not be loaded.";
-        workers.push_back({std::thread([path, gen, destination, cancel, done, restore,
-                                        result = std::move(result)]() mutable {
-                               result->generation = gen;
-                               result->stamp = fileStamp(path);
-                               try {
-                                   result->document = std::make_shared<Document>(load(path, cancel.get()));
-                               } catch (const std::exception &e) {
-                                   try {
-                                       result->error = fromUtf8(e.what());
-                                   } catch (...) {
-                                   }
-                                   if (!cancel->load()) {
-                                       try {
-                                           result->document =
-                                               std::make_shared<Document>(loadSource(path, cancel.get()));
-                                           result->document->plainSource = true;
-                                           result->document->blocks = sourceBlocks(result->document->source);
-                                           for (auto &block : result->document->blocks)
-                                               block.kind = Kind::Paragraph;
-                                       } catch (...) {
-                                       }
-                                   }
-                               }
-                               if (restore && result->document && !cancel->load()) {
-                                   try {
-                                       result->restoreUnchanged =
-                                           restartDigest(result->document->source) == restore->digest;
-                                   } catch (...) {
-                                   }
-                               }
-                               if (!result->document && result->offerCreate) {
-                                   auto attributes = GetFileAttributesW(path.c_str());
-                                   auto error = GetLastError();
-                                   result->missing =
-                                       attributes == INVALID_FILE_ATTRIBUTES &&
-                                       (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
-                               }
-                               if (!cancel->load()) {
-                                   auto pointer = result.release();
-                                   if (!PostMessageW(destination, Loaded, 0, (LPARAM)pointer))
-                                       delete pointer;
-                               }
-                               done->store(true);
-                           }),
-                           cancel, done});
+        loadingJob.start<true>(
+            hwnd, Loaded, std::move(result),
+            [path, restore](LoadedDocument *loadedResult, const std::atomic_bool *cancel) {
+                try {
+                    loadedResult->document =
+                        std::make_shared<Document>(load(path, cancel, &loadedResult->stamp));
+                } catch (const std::exception &e) {
+                    try {
+                        loadedResult->error = fromUtf8(e.what());
+                    } catch (...) {
+                    }
+                    if (!cancel->load()) {
+                        try {
+                            loadedResult->document =
+                                std::make_shared<Document>(loadSource(path, cancel, &loadedResult->stamp));
+                            loadedResult->document->plainSource = true;
+                            loadedResult->document->blocks = sourceBlocks(loadedResult->document->source());
+                            for (auto &block : loadedResult->document->blocks)
+                                block.kind = Kind::Paragraph;
+                        } catch (...) {
+                            loadedResult->document.reset();
+                        }
+                    }
+                }
+                if (loadedResult->document && loadedResult->document->blocks.size() > 16384 &&
+                    !loadedResult->document->plainSource && !cancel->load() &&
+                    !(loadedResult->reloadView && loadedResult->reloadView->source)) {
+                    auto &d = *loadedResult->document;
+                    try {
+                        loadedResult->estimates.build(
+                            d.blocks.size(),
+                            [&](size_t i) { return loadedResult->geometry.estimate(d.blocks[i], d.text); },
+                            cancel);
+                    } catch (...) {
+                        loadedResult->estimates = {};
+                    }
+                }
+                if (loadedResult->reloadView && loadedResult->document && !cancel->load()) {
+                    try {
+                        auto &mark = *loadedResult->reloadView;
+                        auto &d = *loadedResult->document;
+                        if (mark.source)
+                            loadedResult->rawBlocks = sourceBlocks(d.source());
+                        mark.block = mark.resolve(mark.source ? loadedResult->rawBlocks : d.blocks,
+                                                  mark.source || d.plainSource ? d.source() : d.text, cancel);
+                    } catch (...) {
+                        loadedResult->document.reset();
+                    }
+                }
+                if (restore && loadedResult->document && !cancel->load()) {
+                    try {
+                        loadedResult->restoreUnchanged =
+                            restartDigest(loadedResult->document->source()) == restore->digest;
+                    } catch (...) {
+                    }
+                }
+                if (!loadedResult->document && loadedResult->offerCreate) {
+                    auto attributes = GetFileAttributesW(path.c_str());
+                    auto error = GetLastError();
+                    loadedResult->missing = attributes == INVALID_FILE_ATTRIBUTES &&
+                                            (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
+                }
+            });
     }
     void loaded(std::unique_ptr<LoadedDocument> r) {
         if (r->generation != generation)
@@ -3181,14 +3386,15 @@ struct App {
         doc = std::move(r->document);
         watchFile(doc->path, r->stamp);
         source = r->reloadView && r->reloadView->source;
-        rawBlocks.clear();
+        if (!r->reloadView)
+            history = {};
+        outlineIndex = {};
+        rawBlocks = std::move(r->rawBlocks);
         anchor = caret = 0;
         searchMatch = false;
         notice.clear();
         SetWindowTextW(hwnd, (doc->path.filename().wstring() + L" — Voltura Markdown").c_str());
-        if (source)
-            rawBlocks = sourceBlocks(doc->source);
-        resetLayout(false);
+        resetLayout(false, nullptr, r->geometry == layoutSize() ? &r->estimates : nullptr);
         if (r->reloadView && !blocks().empty()) {
             auto index = (size_t)std::min<uint64_t>(r->reloadView->block, blocks().size() - 1);
             if (device()) {
@@ -3205,7 +3411,7 @@ struct App {
                 VMD_TEST_ONLY(restartMatched = true;)
                 source = view.source;
                 if (source)
-                    rawBlocks = sourceBlocks(doc->source);
+                    rawBlocks = sourceBlocks(doc->source());
                 zoom = view.zoom;
                 updateZoomControls();
                 resetLayout(false);
@@ -3242,14 +3448,19 @@ struct App {
         if (!doc)
             return;
         cancelSearch();
-        double ratio = heights.total() > 0 ? scroll / heights.total() : 0;
+        // Preserve the fraction of scrollable travel, including either end.
+        const double page = std::max(1.f, height - top - bottom);
+        const double travel = heights.total() - page;
+        const double ratio = travel > 0 ? std::clamp(scroll / travel, 0., 1.) : 0;
         if (!source && rawBlocks.empty())
-            rawBlocks = sourceBlocks(doc->source);
+            rawBlocks = sourceBlocks(doc->source());
         source = !source;
         anchor = caret = 0;
         searchMatch = false;
         resetLayout(false);
-        scroll = ratio * std::max(0., heights.total() - (height - top - bottom));
+        if (ratio == 1 && !blocks().empty() && device())
+            layout(blocks().size() - 1);
+        scroll = ratio * std::max(0., heights.total() - page);
         bars();
         invalidate();
         if (searching) {
@@ -3331,6 +3542,12 @@ struct App {
                     {122, L"Use Windows theme", false, true, prefs.theme < 0},
                     {125, L"Help\tF1", false, !loading},
                     {123, L"About / open-source licenses", false, !loading}};
+        if (!editor) {
+            menuRows[2] = {165, L"Document outline…\tCtrl+Shift+O", false,
+                           canNavigate() && !doc->plainSource};
+            menuRows[3] = {166, L"Back\tAlt+Left", false, canNavigate() && history.available(false)};
+            menuRows[4] = {167, L"Forward\tAlt+Right", false, canNavigate() && history.available(true)};
+        }
         return createPopup(menuRows);
     }
     HMENU createPopup(std::vector<MenuRow> &rows) {
@@ -3376,12 +3593,12 @@ struct App {
         auto bitmap = CreateCompatibleBitmap(item.hDC, r.right - r.left, r.bottom - r.top);
         auto oldBitmap = SelectObject(dc, bitmap);
         SetViewportOrgEx(dc, -r.left, -r.top, nullptr);
-        COLORREF background = dark ? RGB(28, 34, 45) : RGB(255, 255, 255);
+        COLORREF background = nativeColors(dark).panel;
         auto fill = CreateSolidBrush(background);
         FillRect(dc, &r, fill);
         DeleteObject(fill);
         if (row.separator) {
-            auto pen = CreatePen(PS_SOLID, 1, dark ? RGB(48, 58, 73) : RGB(220, 226, 235));
+            auto pen = CreatePen(PS_SOLID, 1, nativeColors(dark).border);
             auto previous = SelectObject(dc, pen);
             MoveToEx(dc, r.left + (int)(12 * scale()), (r.top + r.bottom) / 2, nullptr);
             LineTo(dc, r.right - (int)(12 * scale()), (r.top + r.bottom) / 2);
@@ -3389,7 +3606,7 @@ struct App {
             DeleteObject(pen);
         } else {
             if ((item.itemState & ODS_SELECTED) && row.enabled) {
-                auto hover = CreateSolidBrush(dark ? RGB(46, 59, 78) : RGB(230, 237, 250));
+                auto hover = CreateSolidBrush(nativeColors(dark).hover);
                 auto oldBrush = SelectObject(dc, hover);
                 auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
                 RoundRect(dc, r.left + (int)(4 * scale()), r.top + (int)(2 * scale()),
@@ -3400,8 +3617,7 @@ struct App {
                 DeleteObject(hover);
             }
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, !row.enabled ? (dark ? RGB(108, 119, 136) : RGB(148, 157, 170))
-                                          : (dark ? RGB(229, 233, 240) : RGB(32, 41, 56)));
+            SetTextColor(dc, !row.enabled ? (nativeColors(dark).disabled) : (nativeColors(dark).text));
             auto font = SelectObject(dc, uiFont);
             RECT label = r;
             label.left += (LONG)(34 * scale());
@@ -3415,9 +3631,8 @@ struct App {
                 RECT cap{label.right - size.cx - (LONG)(16 * scale()),
                          (r.top + r.bottom - size.cy) / 2 - (LONG)(2 * scale()), label.right,
                          (r.top + r.bottom + size.cy) / 2 + (LONG)(2 * scale())};
-                auto capBrush = CreateSolidBrush(dark ? RGB(36, 44, 57) : RGB(245, 247, 250));
-                auto capPen = CreatePen(PS_SOLID, std::max(1, (int)scale()),
-                                        dark ? RGB(71, 83, 101) : RGB(190, 199, 212));
+                auto capBrush = CreateSolidBrush(nativeColors(dark).keycap);
+                auto capPen = CreatePen(PS_SOLID, std::max(1, (int)scale()), nativeColors(dark).keyBorder);
                 auto oldBrush = SelectObject(dc, capBrush);
                 auto oldPen = SelectObject(dc, capPen);
                 RoundRect(dc, cap.left, cap.top, cap.right, cap.bottom, (int)(6 * scale()),
@@ -3433,8 +3648,7 @@ struct App {
                       DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
             SelectObject(dc, font);
             if (row.checked) {
-                auto pen = CreatePen(PS_SOLID, std::max(1, (int)(1.7f * scale())),
-                                     dark ? RGB(144, 185, 255) : RGB(39, 95, 199));
+                auto pen = CreatePen(PS_SOLID, std::max(1, (int)(1.7f * scale())), nativeColors(dark).accent);
                 auto previous = SelectObject(dc, pen);
                 LONG x = r.left + (LONG)(14 * scale()), y = (r.top + r.bottom) / 2;
                 POINT points[] = {{x, y},
@@ -3452,7 +3666,7 @@ struct App {
     }
     void menu() {
         auto popup = createMenu();
-        HBRUSH background = CreateSolidBrush(dark ? RGB(28, 34, 45) : RGB(255, 255, 255));
+        HBRUSH background = CreateSolidBrush(nativeColors(dark).panel);
         MENUINFO info{sizeof(info)};
         info.fMask = MIM_BACKGROUND;
         info.hbrBack = background;
@@ -3478,28 +3692,60 @@ struct App {
             return;
         }
         auto destination = linkAt(x, y);
-        if (destination.empty())
+        std::vector<MenuRow> rows;
+        size_t code = SIZE_MAX;
+        auto initialDoc = doc;
+        if (!destination.empty())
+            rows.push_back({1, L"Copy link"});
+        else if (!source && doc && !blocks().empty() && y >= top && y < height - bottom) {
+            auto i = heights.find(scroll + y - top);
+            if (blocks()[i].kind == Kind::Code) {
+                code = CodeView::first(blocks(), i);
+                rows = {{2, L"Copy code"},
+                        {3, codeView.collapsed(blocks()[code]) ? L"Expand code\tCtrl+Shift+J"
+                                                               : L"Collapse code\tCtrl+Shift+J"},
+                        {0, L"", true},
+                        {4, L"Wrap code lines\tCtrl+Shift+W", false, true, prefs.wrapCode},
+                        {5, L"Show code line numbers\tCtrl+Shift+L", false, true, prefs.numberCode}};
+            }
+        }
+        if (rows.empty())
             return;
-        std::vector<MenuRow> rows{{1, L"Copy link"}};
         auto popup = createPopup(rows);
-        HBRUSH background = CreateSolidBrush(dark ? RGB(28, 34, 45) : RGB(255, 255, 255));
+        HBRUSH background = CreateSolidBrush(nativeColors(dark).panel);
         MENUINFO info{sizeof(info)};
         info.fMask = MIM_BACKGROUND;
         info.hbrBack = background;
         SetMenuInfo(popup, &info);
         menuOpen = true;
-        auto id = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION,
-                                 point.x, point.y, 0, hwnd, nullptr);
+        auto id = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION, point.x, point.y,
+                                 0, hwnd, nullptr);
         menuOpen = false;
         DestroyMenu(popup);
         DeleteObject(background);
-        if (id == 1) {
-            notice = copyText(hwnd, destination) ? L"Link copied."
-                                                  : L"The clipboard is unavailable. Try again.";
+        if (initialDoc != doc)
+            return;
+        if (id == 2 && code != SIZE_MAX) {
+            notice = copyText(hwnd, codeText(code)) ? L"Code copied."
+                                                    : L"The clipboard is unavailable. Try again.";
+            invalidate();
+        } else if (id >= 3 && id <= 5 && code != SIZE_MAX)
+            changeCodeDisplay(id, code);
+        else if (id == 1) {
+            notice =
+                copyText(hwnd, destination) ? L"Link copied." : L"The clipboard is unavailable. Try again.";
             invalidate();
         }
     }
     void command(int id) {
+        if (id == 165) {
+            showOutline();
+            return;
+        }
+        if (id == 166 || id == 167) {
+            navigate(id == 167);
+            return;
+        }
         if (id == 160) {
             beginEdit(true);
             return;
@@ -3632,25 +3878,35 @@ struct App {
             break;
         case 202:
         case 203:
-            find(true, id == 202); SetFocus(search); break;
+            find(true, id == 202);
+            SetFocus(search);
+            break;
         case 204:
-            closeSearch(); break;
+            closeSearch();
+            break;
         case 205: {
             std::vector<MenuRow> rows{{206, L"Match case", false, true, findOptions.matchCase},
                                       {207, L"Whole word", false, true, findOptions.wholeWord}};
             auto popup = createPopup(rows);
-            RECT r; GetWindowRect(findButtons[3], &r);
-            auto choice = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_LEFTALIGN, r.left, r.bottom, 0, hwnd, nullptr);
+            RECT r;
+            GetWindowRect(findButtons[3], &r);
+            auto choice =
+                TrackPopupMenu(popup, TPM_RETURNCMD | TPM_LEFTALIGN, r.left, r.bottom, 0, hwnd, nullptr);
             DestroyMenu(popup);
-            if (choice) command(choice);
-            SetFocus(search); break;
+            if (choice)
+                command(choice);
+            SetFocus(search);
+            break;
         }
         case 206:
         case 207:
             if (editorSearch()) {
-                if (id == 206) findOptions.matchCase = !findOptions.matchCase;
-                else findOptions.wholeWord = !findOptions.wholeWord;
-                cancelSearch(); find(false);
+                if (id == 206)
+                    findOptions.matchCase = !findOptions.matchCase;
+                else
+                    findOptions.wholeWord = !findOptions.wholeWord;
+                cancelSearch();
+                find(false);
             }
             break;
         case 110:
@@ -3705,30 +3961,37 @@ Read Markdown files, or choose Edit Markdown (Ctrl+E) to edit source. Ctrl+N cre
 ## Edit mode
 
 - **Heading, Bold, Italic, Underline, Link, Code, List, Image, Insert:** insert Markdown around a selection or use editable placeholders. Insert includes tables, images, lists, quotes, code, and rules.
-- **Live:** edit source on the left and see the formatted document update on the right after a typing pause. This is the default for wide edit windows. Smaller windows keep the source/preview toggle; enabling Live stacks the panes.
+- **Source, Split and Preview** switch between writing, working side by side and reading the draft. Split starts automatically in wide windows. In narrow windows it stacks the panes. Drag the divider to resize them.
+- Click a task checkbox in the preview or press Ctrl+Enter on a task line in source. Ctrl+Z undoes the change.
+- Ctrl+click a preview block to jump to its source. Use More to turn synchronized scrolling on or off.
 - **Code:** wrap selected text in a fenced code block, or insert a selected placeholder.
 - **Image (Ctrl+Shift+I):** enter alt text and a file path or HTTPS URL, browse local images, or insert a placeholder to fill in later.
-- **More edit shortcuts:** Ctrl+Shift+1–6 for headings; Ctrl+Shift+0 for normal text; Ctrl+Shift+7/8/9 for numbered/bulleted/task lists; Ctrl+Shift+C/K for code block/inline code; Ctrl+Shift+Q/X for quote/strikethrough; Ctrl+Shift+L for live preview. Undo/Redo are also in Insert.
+- Use Ctrl+Shift+1–6 for headings, Ctrl+Shift+0 for normal text and Ctrl+Shift+7/8/9 for numbered, bulleted or task lists. Ctrl+Shift+C/K inserts a code block or inline code. Ctrl+Shift+Q/X adds a quote or strikethrough. Ctrl+Shift+L toggles Split.
 - **Table:** choose body rows and columns; the header row is added automatically.
 - **Preview / Source (Ctrl+Shift+V):** preview the unsaved draft and return without losing undo history.
 - **Ctrl+B / Ctrl+I / Ctrl+U / Ctrl+K:** bold, italic, underline, or insert a link. Underline uses supported `<u>` HTML tags. Ctrl+Z/Ctrl+Y undo/redo; Ctrl+F finds source text.
 - **Save (Ctrl+S) / Save As (Ctrl+Shift+S):** write explicitly. Unsaved changes have an asterisk; leaving asks to save, discard, or cancel.
 - **Warnings:** live checks after a typing pause identify unclosed fences, missing local files, and broken heading links. Select a warning to jump to source. Warnings allow saving; remote targets are not checked.
-- **View mode:** leave the editor and return to reading. Escape returns from preview first, then switches to view mode. Tab inserts a tab in source; Ctrl+Tab moves to the toolbar. Editor buttons stay visible in fullscreen.
-- **Find/Replace (Ctrl+H), Outline (Ctrl+Shift+O):** replace source text or jump to a heading. Enter continues lists; Shift+Tab outdents selected lines.
-- **Insert tools:** edit existing tables, copy images into an assets folder, paste clipboard images, link to a heading, toggle source highlighting or synchronized scrolling, export HTML, and print/PDF. Save a new document before copying images. Ctrl+click a preview heading to jump to source.
-- **Recover draft:** restore a background crash checkpoint as an unsaved document. Checkpoints never overwrite the original file. Explicit save or discard clears obsolete checkpoints.
-- When an open file changes elsewhere, choose Reload or Dismiss. In Reader mode, press F5 to reload the current file. Saving over external changes requires confirmation. Insert also includes Reload from disk. Updates wait while modified drafts are open. Use Cancel pending action to stop a background image, replacement, or export operation.
+- **Read** returns to the reader. Escape returns from Preview first. Ctrl+Tab moves from the source to the toolbar. Editor buttons stay visible in fullscreen.
+- **Find and replace** opens with Ctrl+H. Ctrl+Shift+O filters headings in the draft. Enter continues lists and Shift+Tab outdents selected lines.
+- **Insert** includes table tools, managed images and links to headings. Save a new document before copying images into its assets folder.
+- **More** includes Undo, Redo, source highlighting, HTML export, Print / PDF and Reload from disk. Cancel pending action stops an image, replacement or export job.
+- Ctrl+Shift+D shows word and character counts for the source and selection, the current line and column, and saved file details.
+- **Recover draft** (Ctrl+Shift+R) lets you filter and preview crash checkpoints. Open one as an unsaved copy, then use Save As. Recovery leaves the original alone.
+- If the file changes elsewhere, choose Reload or Dismiss. Reader mode also accepts F5. Saving over external changes requires confirmation. Updates wait while a modified draft is open.
 
 Use the **back arrow** or <kbd>Escape</kbd> to return to your reading position.
 
 ## Open and read
 
+- Press Ctrl+Shift+O for a searchable outline. Alt+Left goes back to your previous position and Alt+Right moves forward.
+- F7 and Shift+F7 move between links. Press Enter to open the focused link.
+- Right-click code to wrap lines (Ctrl+Shift+W), show line numbers (Ctrl+Shift+L) or collapse a block (Ctrl+Shift+J). Search expands a hidden match. Copy keeps the full code.
 - **Open a file:** use the folder icon or <kbd>Ctrl</kbd>+<kbd>O</kbd>.
 - **Drag and drop:** drop a Markdown file into the window.
 - **Reveal controls:** move the pointer. Hover over an icon to see its name.
 - **Scroll:** <kbd>↑</kbd>/<kbd>↓</kbd> move vertically; <kbd>←</kbd>/<kbd>→</kbd> move horizontally across wide tables and code.
-- **Links:** colored link text shows its destination on hover. Right-click a link and choose **Copy link** to copy its destination, even when the reader cannot open it. Click a heading link to navigate within the document; synchronized Live preview follows the destination in source too.
+- **Links:** colored link text shows its destination on hover. Right-click a link and choose **Copy link** to copy its destination, even when the reader cannot open it. Click a heading link to navigate within the document; the synchronized Split preview follows the destination in source too.
 - **Code blocks:** click the copy icon in the upper-right corner to copy the complete block, including indentation and line breaks. Hover for **Copy code to clipboard**; **Copied!** confirms success.
 - Fenced code with a recognized language label uses basic syntax coloring: PowerShell, JavaScript/TypeScript, C#, C/C++, Python, JSON/JSONC, SQL, and shell/Bash. Other labels remain plain text. Inline code has a subtle background.
 - HTML tables support merged cells, captions, nested tables, images, and alignment hints. HTML images respect width/height, pictures can select light/dark sources, and simple SVG badges retain sharp text at different zoom levels. Adjacent Markdown badges wrap together.
@@ -3864,22 +4127,24 @@ In the **three-dot menu**:
         searchMatch = false;
         notice.clear();
         bars();
-        SetWindowTextW(hwnd, doc ? (doc->path.filename().wstring() + L" — Voltura Markdown").c_str()
-                                 : L"Voltura Markdown");
+        if (!editor)
+            SetWindowTextW(hwnd, doc ? (doc->path.filename().wstring() + L" — Voltura Markdown").c_str()
+                                     : L"Voltura Markdown");
         invalidateHeader();
         invalidate();
         SetFocus(hwnd);
-        if (editor) {
-            editor->setVisible(true);
+        if (editor)
             editor->focus();
-        }
     }
     void showSearch() {
         if (editorSearch()) {
-            if (editor->busy()) return;
+            if (editor->busy())
+                return;
             editor->prepareFind();
         }
         bool reopening = !searching;
+        if (reopening)
+            recordSearchOrigin = canNavigate();
         searching = true;
         positions();
         if (informationView)
@@ -3889,7 +4154,8 @@ In the **three-dot menu**:
         updateFindControls();
         SetFocus(search);
         SendMessageW(search, EM_SETSEL, 0, -1);
-        if (reopening && GetWindowTextLengthW(search)) find(false);
+        if (reopening && GetWindowTextLengthW(search))
+            find(false);
         invalidateHeader();
         invalidate();
     }
@@ -3902,8 +4168,12 @@ In the **three-dot menu**:
         ShowWindow(search, SW_HIDE);
         updateFindControls();
         positions();
-        if (informationView) ShowWindow(backButton, SW_SHOWNA);
-        if (editorSearch()) editor->focus(); else SetFocus(hwnd);
+        if (informationView)
+            ShowWindow(backButton, SW_SHOWNA);
+        if (editorSearch())
+            editor->focus();
+        else
+            SetFocus(hwnd);
         invalidate();
     }
     SearchOptions findOptions;
@@ -3914,38 +4184,49 @@ In the **three-dot menu**:
     std::vector<float> findMarkers;
     float activeFindMarker = -1;
     void queueFindMarkers() {
-        if (matchIndex && !editorSearch()) SetTimer(hwnd, 21, 30, nullptr);
+        if (matchIndex && !editorSearch())
+            SetTimer(hwnd, 21, 30, nullptr);
     }
     double matchDocumentY(uint32_t at) {
         auto &bs = blocks();
-        if (bs.empty()) return 0;
+        if (bs.empty())
+            return 0;
         auto i = blockAtPosition(bs, at);
         // Use the same measured/estimated height index as the scrollbar. Never force layout.
-        return heights.before(i) + heights.values[i] *
-            std::clamp(double(at - bs[i].start) / std::max(1u, bs[i].length), 0., 1.);
+        return heights.before(i) +
+               heights.values[i] * std::clamp(double(at - bs[i].start) / std::max(1u, bs[i].length), 0., 1.);
     }
     void projectFindMarkers() {
-        findMarkers.clear(); activeFindMarker = -1;
-        if (!searching || editorSearch() || !matchIndex || !doc || blocks().empty()) return;
+        findMarkers.clear();
+        activeFindMarker = -1;
+        if (!searching || editorSearch() || !matchIndex || !doc || blocks().empty())
+            return;
         float track = std::max(1.f, height - top - bottom);
         std::vector<bool> rows((size_t)std::ceil(track * scale()) + 1);
-        for (auto at : matchIndex->offsets) {
-            auto row = (size_t)std::clamp(std::llround(matchDocumentY(at) / std::max(1., heights.total()) * (rows.size()-1)),
-                                        0LL, (long long)rows.size()-1);
+        matchIndex->markers([&](uint32_t at) {
+            auto row = (size_t)std::clamp(
+                std::llround(matchDocumentY(at) / std::max(1., heights.total()) * (rows.size() - 1)), 0LL,
+                (long long)rows.size() - 1);
             rows[row] = true;
-        }
-        for (size_t i = 0; i < rows.size(); ++i) if (rows[i]) findMarkers.push_back(top + i / scale());
-        if (searchMatch) activeFindMarker = top + (float)(matchDocumentY(anchor) / std::max(1., heights.total()) * track);
+        });
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (rows[i])
+                findMarkers.push_back(top + i / scale());
+        if (searchMatch)
+            activeFindMarker = top + (float)(matchDocumentY(anchor) / std::max(1., heights.total()) * track);
         invalidate();
     }
     void cancelCount() {
         ++countGeneration;
-        matchIndex.reset(); findSnapshot.reset(); findMarkers.clear(); activeFindMarker = -1;
+        matchIndex.reset();
+        findSnapshot.reset();
+        findMarkers.clear();
+        activeFindMarker = -1;
         KillTimer(hwnd, 21);
-        if (editorSearch()) editor->setFindResults(nullptr, UINT32_MAX);
-        if (countCancel)
-            countCancel->store(true);
-        countCancel.reset();
+        if (editorSearch())
+            editor->setFindResults(nullptr, UINT32_MAX);
+        countJob.cancel();
+        countActive = false;
         countStarted = countReady = countPending = false;
         searchTotal = 0;
         searchIndex = 0;
@@ -3964,8 +4245,7 @@ In the **three-dot menu**:
         ++findGeneration;
         KillTimer(hwnd, 3);
         KillTimer(hwnd, 22);
-        if (findCancel)
-            findCancel->store(true);
+        findJob.cancel();
         if (resetCount) {
             KillTimer(hwnd, 23);
             cancelCount();
@@ -3974,8 +4254,7 @@ In the **three-dot menu**:
     void refreshSearchStatus() {
         int64_t total = (int64_t)searchTotal;
         int64_t current = searchMatch && total ? (searchIndex % total + total) % total + 1 : 0;
-        searchStatus =
-            countReady ? std::to_wstring(current) + L"/" + std::to_wstring(searchTotal) : L"…";
+        searchStatus = countReady ? std::to_wstring(current) + L"/" + std::to_wstring(searchTotal) : L"…";
         // Retain the previous completed status during debounce and fast searches.
         // A delayed progress indicator avoids blank/ellipsis/result flashes per key.
         if (countReady) {
@@ -3988,15 +4267,18 @@ In the **three-dot menu**:
         invalidateHeader();
     }
     void find(bool advance, bool backwards = false, bool reveal = true) {
-        if (!searching) return;
-        if (editorSearch() && editor->isPreview()) editor->prepareFind();
+        if (!searching)
+            return;
+        if (editorSearch() && editor->isPreview())
+            editor->prepareFind();
         revealFind = reveal;
 #ifdef VMD_TESTING
         if (!metricsFile.empty())
             findStarted = std::chrono::steady_clock::now();
 #endif
         cancelSearch(false);
-        if (!doc && !editorSearch()) return;
+        if (!doc && !editorSearch())
+            return;
         int n = GetWindowTextLengthW(search);
         query.resize(n + 1);
         GetWindowTextW(search, query.data(), n + 1);
@@ -4010,7 +4292,7 @@ In the **three-dot menu**:
             invalidate();
             return;
         }
-        bool continuing = advance && searchMatch && countCancel && query == countQuery;
+        bool continuing = advance && searchMatch && countActive && query == countQuery;
         uint32_t start = advance ? (backwards    ? std::min(anchor, caret)
                                     : continuing ? anchor + 1
                                                  : std::max(anchor, caret))
@@ -4018,10 +4300,14 @@ In the **three-dot menu**:
         if (!continuing) {
             cancelCount();
             countQuery = query;
-            countCancel = std::make_shared<std::atomic_bool>(false);
+            countActive = true;
             if (editorSearch()) {
                 findSnapshot = editor->findTextSnapshot();
                 findRevision = editor->textRevision();
+            } else {
+                findSnapshot = source || doc->plainSource
+                                   ? doc->sourceBuffer
+                                   : std::shared_ptr<const std::wstring>(doc, &doc->text);
             }
 #ifdef VMD_TESTING
             if (!metricsFile.empty())
@@ -4030,37 +4316,24 @@ In the **three-dot menu**:
             refreshSearchStatus();
             SetTimer(hwnd, 23, 250, nullptr);
         }
-        auto document = doc;
-        auto snapshot = findSnapshot;
         auto options = editorSearch() ? findOptions : SearchOptions{};
-        bool raw = source;
-        auto q = query;
-        auto gen = findGeneration;
-        auto countGen = countGeneration;
         int step = continuing ? (backwards ? -1 : 1) : 0;
-        findCancel = std::make_shared<std::atomic_bool>(false);
-        auto cancel = findCancel;
-        auto done = std::make_shared<std::atomic_bool>(false);
-        HWND destination = hwnd;
-        auto documentGen = generation;
-        reap();
-        workers.reserve(workers.size() + 1);
-        auto result = std::make_unique<SearchResult>(
-            SearchResult{gen, documentGen, raw, -1, (uint32_t)q.size(), step, start, backwards, countGen});
-        result->editing = editorSearch(); result->revision = findRevision;
-        workers.push_back({std::thread([document, snapshot, options, raw, q, start, gen, cancel, done, destination, documentGen,
-                                        backwards, step, countGen, result = std::move(result)]() mutable {
-                               auto &s = snapshot ? *snapshot : (raw || document->plainSource ? document->source : document->text);
-                               int found = findMatch(s, q, start, backwards, *cancel, options);
-                               if (!cancel->load()) {
-                                   result->found = found;
-                                   auto r = result.release();
-                                   if (!PostMessageW(destination, WM_APP + 3, 0, (LPARAM)r))
-                                       delete r;
-                               }
-                               done->store(true);
-                           }),
-                           cancel, done});
+        auto result = std::make_unique<SearchResult>(SearchResult{findGeneration, generation, source, -1,
+                                                                  (uint32_t)query.size(), step, start,
+                                                                  backwards, countGeneration});
+        result->editing = editorSearch();
+        result->revision = findRevision;
+        if (continuing && countReady && matchIndex) {
+            result->found = matchIndex->seek(start, backwards);
+            searchResult(std::move(result));
+            return;
+        }
+        findJob.start(hwnd, WM_APP + 3, std::move(result),
+                      [snapshot = findSnapshot, options, q = query](SearchResult *match,
+                                                                    const std::atomic_bool *cancel) {
+                          match->found =
+                              findMatch(*snapshot, q, match->start, match->backwards, *cancel, options);
+                      });
     }
     struct SearchResult {
         uint64_t gen, documentGen;
@@ -4093,47 +4366,55 @@ In the **three-dot menu**:
     bool countStarted = false, countReady = false, countPending = false, countBackwards = false;
     uint32_t countStart = 0;
     std::wstring countQuery, searchStatus, searchDisplayStatus;
-    std::shared_ptr<std::atomic_bool> findCancel, countCancel;
+    WindowJob<SearchResult> findJob;
+    WindowJob<CountResult> countJob;
+    bool countActive = false;
     void startCount(uint32_t start, bool backwards) {
-        if (countStarted || !countCancel)
+        if (countStarted || !countActive || !findSnapshot)
             return;
         countStarted = true;
-        auto document = doc;
-        auto snapshot = findSnapshot;
         auto options = editorSearch() ? findOptions : SearchOptions{};
-        auto q = countQuery;
-        auto cancel = countCancel;
-        auto done = std::make_shared<std::atomic_bool>(false);
-        auto gen = countGeneration, documentGen = generation;
-        bool raw = source;
-        HWND destination = hwnd;
-        workers.reserve(workers.size() + 1);
-        auto result = std::make_unique<CountResult>(CountResult{gen, documentGen, raw, {}, backwards});
-        result->editing = editorSearch(); result->revision = findRevision;
-        workers.push_back({std::thread([document, snapshot, options, q, cancel, done, gen, documentGen, raw, destination, start,
-                                        backwards, result = std::move(result)]() mutable {
-                               SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                               auto &s = snapshot ? *snapshot : (raw || document->plainSource ? document->source : document->text);
-                               auto index = std::make_shared<MatchIndex>(indexMatches(s, q, *cancel, options));
-                               if (!cancel->load()) {
-                                   result->count = {index->offsets.size(), (uint64_t)(std::lower_bound(index->offsets.begin(), index->offsets.end(), start) - index->offsets.begin())};
-                                   result->index = std::move(index);
-                                   auto r = result.release();
-                                   if (!PostMessageW(destination, WM_APP + 5, 0, (LPARAM)r))
-                                       delete r;
+        auto result =
+            std::make_unique<CountResult>(CountResult{countGeneration, generation, source, {}, backwards});
+        result->editing = editorSearch();
+        result->revision = findRevision;
+        countJob.start(hwnd, WM_APP + 5, std::move(result),
+                       [snapshot = findSnapshot, q = countQuery, options,
+                        start](CountResult *matches, const std::atomic_bool *cancel) {
+                           auto thread = GetCurrentThread();
+                           int priority = GetThreadPriority(thread);
+                           struct RestorePriority {
+                               HANDLE thread;
+                               int value;
+                               ~RestorePriority() {
+                                   if (value != THREAD_PRIORITY_ERROR_RETURN)
+                                       SetThreadPriority(thread, value);
                                }
-                               done->store(true);
-                           }),
-                           cancel, done});
+                           } restore{thread, priority};
+                           if (priority != THREAD_PRIORITY_ERROR_RETURN)
+                               SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
+                           try {
+                               auto index = std::make_shared<MatchIndex>(
+                                   indexMatches(*snapshot, q, *cancel, options, start));
+                               matches->count = index->count;
+                               matches->index = std::move(index);
+                           } catch (const std::bad_alloc &) {
+                               // A failed highlight allocation need not disable navigation.
+                               matches->count = countMatches(*snapshot, q, start, *cancel, options);
+                           }
+                       });
     }
     void countResult(std::unique_ptr<CountResult> r) {
-        if (r->gen != countGeneration || !countCancel || r->editing != editorSearch() ||
-            (r->editing ? r->revision != editor->textRevision() : (r->documentGen != generation || r->source != source))) return;
+        if (r->gen != countGeneration || !countActive || r->editing != editorSearch() ||
+            (r->editing ? r->revision != editor->textRevision()
+                        : (r->documentGen != generation || r->source != source)))
+            return;
         matchIndex = r->index;
         if (editorSearch()) {
             editor->setFindResults(matchIndex, searchMatch ? anchor : UINT32_MAX);
             editor->presentFind();
-        } else queueFindMarkers();
+        } else
+            queueFindMarkers();
         invalidate();
         searchTotal = r->count.total;
         searchIndex += (int64_t)r->count.beforeStart - (r->backwards ? 1 : 0);
@@ -4151,7 +4432,9 @@ In the **three-dot menu**:
     }
     void searchResult(std::unique_ptr<SearchResult> r) {
         if (r->gen != findGeneration || r->editing != editorSearch() ||
-            (r->editing ? r->revision != editor->textRevision() : (r->documentGen != generation || r->source != source))) return;
+            (r->editing ? r->revision != editor->textRevision()
+                        : (r->documentGen != generation || r->source != source)))
+            return;
         if (r->found < 0) {
             notice.clear();
             searchMatch = false;
@@ -4167,19 +4450,31 @@ In the **three-dot menu**:
         searchMatch = !editorSearch() || revealFind;
         searchIndex += r->step;
         if (editorSearch()) {
-            auto first = std::make_shared<MatchIndex>(); first->length = r->length; first->offsets.push_back(anchor);
+            auto first = std::make_shared<MatchIndex>();
+            first->length = r->length;
+            first->offsets.push_back(anchor);
             editor->setFindResults(matchIndex ? matchIndex : first, revealFind ? anchor : UINT32_MAX);
-            if (revealFind) editor->revealFind(anchor, r->length);
+            if (revealFind)
+                editor->revealFind(anchor, r->length);
             editor->presentFind();
 #ifdef VMD_TESTING
             if (!metricsFile.empty()) {
                 std::ofstream out(std::filesystem::path(metricsFile), std::ios::app);
-                out << "{\"search_match_paint_ms\":" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - findStarted).count()
-                    << ",\"count_started\":" << (countStarted ? "true" : "false") << ",\"search_anchor\":" << anchor << "}\n";
+                out << "{\"search_match_paint_ms\":"
+                    << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                                 findStarted)
+                           .count()
+                    << ",\"count_started\":" << (countStarted ? "true" : "false")
+                    << ",\"search_anchor\":" << anchor << "}\n";
             }
 #endif
-        } else if (revealFind)
+        } else if (revealFind) {
+            if (recordSearchOrigin) {
+                remember();
+                recordSearchOrigin = false;
+            }
             jump(anchor, true);
+        }
         queueFindMarkers();
         refreshSearchStatus();
         invalidate();
@@ -4194,12 +4489,14 @@ In the **three-dot menu**:
             startCount(countStart, countBackwards);
         }
     }
-    void jump(uint32_t position, bool context = false) {
+    void jump(uint32_t position, bool context = false, bool alignBottom = false) {
         stopScrolling();
         if (!doc || blocks().empty())
             return;
         auto &bs = blocks();
         size_t i = blockAtPosition(bs, position);
+        if (!source && bs[i].kind == Kind::Code && codeView.collapsed(bs[i]))
+            changeCodeDisplay(3, i);
         auto &l = layout(i);
         scroll = heights.before(i);
         for (auto &p : l.parts)
@@ -4208,10 +4505,15 @@ In the **three-dot menu**:
                 DWRITE_HIT_TEST_METRICS m{};
                 if (!p.layout) {
                     scroll += p.y;
+                    if (alignBottom)
+                        scroll -= std::max(0.f, height - top - bottom - p.height);
                     break;
                 }
-                p.layout->HitTestTextPosition(position - p.start, FALSE, &x, &y, &m);
+                if (FAILED(p.layout->HitTestTextPosition(position - p.start, FALSE, &x, &y, &m)))
+                    break;
                 scroll += p.y + y;
+                if (alignBottom)
+                    scroll -= std::max(0.f, height - top - bottom - m.height);
                 if (context)
                     scroll -= std::min<double>(2 * m.height, std::max(0.f, height - top - bottom - m.height));
                 if (context && i == 0 && position == bs.front().start)
@@ -4240,8 +4542,8 @@ In the **three-dot menu**:
         invalidate();
     }
     bool selectionAt(float x, float y) {
-        if (!doc || anchor == caret || searchMatch || blocks().empty() || dragging || scrollDrag ||
-            x < 0 || x >= width || y < top || y >= height - bottom)
+        if (!doc || anchor == caret || searchMatch || blocks().empty() || dragging || scrollDrag || x < 0 ||
+            x >= width || y < top || y >= height - bottom)
             return false;
         auto [begin, end] = std::minmax(anchor, caret);
         size_t i = heights.find(scroll + y - top);
@@ -4251,8 +4553,8 @@ In the **three-dot menu**:
                 continue;
             BOOL trailing = FALSE, inside = FALSE;
             DWRITE_HIT_TEST_METRICS m{};
-            if (SUCCEEDED(p.layout->HitTestPoint(x - originX - p.x, y - originY - p.y, &trailing,
-                                                  &inside, &m)) &&
+            if (SUCCEEDED(
+                    p.layout->HitTestPoint(x - originX - p.x, y - originY - p.y, &trailing, &inside, &m)) &&
                 inside && m.isText && p.start + m.textPosition < end &&
                 p.start + m.textPosition + m.length > begin)
                 return true;
@@ -4289,39 +4591,59 @@ In the **three-dot menu**:
                         chosen->start + m.textPosition + (trailing ? m.length : 0));
     }
     void activateLink(uint32_t position) {
-        if (source || !doc)
+        if (source || !doc || doc->blocks.empty())
             return;
-        for (auto &b : doc->blocks)
-            if (position >= b.start && position <= b.start + b.length) {
-                for (auto &r : b.runs)
-                    if (position >= r.start && position < r.start + r.length && !r.link.empty()) {
-                        if (r.link.starts_with(L"#")) {
-                            auto id = r.link.substr(1);
-                            std::wstring decoded(id.size() + 1, L'\0');
-                            DWORD length = (DWORD)decoded.size();
-                            if (SUCCEEDED(
-                                    UrlUnescapeW(id.data(), decoded.data(), &length, URL_UNESCAPE_AS_UTF8))) {
-                                decoded.resize(length);
-                                id = std::move(decoded);
-                            }
-                            visitBlocks(doc->blocks, [&](const Block &target) {
-                                if (target.anchor && *target.anchor == id) {
-                                    jump(target.start);
-                                    invalidate();
-                                    return false;
-                                }
-                                return true;
-                            });
-                        } else if (!openLink(r.link, doc->path.wstring())) {
-                            notice = L"This link cannot be opened by the reader.";
-                            invalidate();
-                        }
+        auto &b = doc->blocks[blockAtPosition(doc->blocks, position)];
+        for (auto &r : b.runs) {
+            if (position < r.start || position >= r.start + r.length || r.link.empty())
+                continue;
+            if (r.link.starts_with(L"#")) {
+                std::wstring id(r.link.substr(1));
+                std::wstring decoded(id.size() + 1, L'\0');
+                DWORD length = (DWORD)decoded.size();
+                if (SUCCEEDED(UrlUnescapeW(id.data(), decoded.data(), &length, URL_UNESCAPE_AS_UTF8))) {
+                    decoded.resize(length);
+                    id = std::move(decoded);
+                }
+                outlineIndex.get(doc);
+                for (auto heading : outlineIndex.anchors) {
+                    if (*heading->anchor == id) {
+                        remember();
+                        jump(heading->start);
+                        invalidate();
                         return;
                     }
+                }
+                notice = L"Heading not found in this document.";
+                invalidate();
+            } else if (!openLink(std::wstring(r.link), doc->path.wstring())) {
+                notice = L"This link cannot be opened by the reader.";
+                invalidate();
             }
+            return;
+        }
     }
     void key(WPARAM key) {
         bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+        if (ctrl && shift && !editor && !source && doc && !loading &&
+            (key == 'W' || key == 'L' || key == 'J')) {
+            changeCodeDisplay(key == 'J' ? 3 : key == 'W' ? 4 : 5, visibleCode());
+            return;
+        }
+        if (key == VK_F7 && !ctrl && !editor && !source && doc && !loading) {
+            selectLink(shift);
+            return;
+        }
+        if (key == VK_RETURN && focusOnLink && !searching && anchor < caret) {
+            focusOnLink = false;
+            activateLink(anchor);
+            return;
+        }
+        focusOnLink = false;
+        if (ctrl && shift && key == 'O' && !editor) {
+            showOutline();
+            return;
+        }
         if (ctrl && key == 'N') {
             beginEdit(true);
             return;
@@ -4330,9 +4652,20 @@ In the **three-dot menu**:
             beginEdit();
             return;
         }
-        if (key == VK_ESCAPE && searching) { closeSearch(); return; }
-        if (ctrl && key == 'F') { showSearch(); return; }
-        if (key == VK_F3) { if (!searching) showSearch(); find(true, shift); return; }
+        if (key == VK_ESCAPE && searching) {
+            closeSearch();
+            return;
+        }
+        if (ctrl && key == 'F') {
+            showSearch();
+            return;
+        }
+        if (key == VK_F3) {
+            if (!searching)
+                showSearch();
+            find(true, shift);
+            return;
+        }
         if (key == VK_F5 && !editor && !ctrl && !shift) {
             reloadReaderFile();
             return;
@@ -4503,26 +4836,30 @@ In the **three-dot menu**:
         ScreenToClient(item.hwndItem, &cursor);
         bool hover = PtInRect(&r, cursor), focus = (item.itemState & ODS_FOCUS) != 0;
         bool active = (item.CtlID == 102 && source) || (item.CtlID == 104 && fullscreen);
-        COLORREF bg = dark ? RGB(28, 34, 45) : RGB(255, 255, 255),
-                 fg = dark ? RGB(210, 221, 238) : RGB(57, 75, 98);
-        if (item.itemState & ODS_DISABLED) fg = dark ? RGB(91, 101, 116) : RGB(153, 161, 173);
+        COLORREF bg = nativeColors(dark).panel, fg = nativeColors(dark).icon;
+        if (item.itemState & ODS_DISABLED)
+            fg = nativeColors(dark).iconDisabled;
         if (hover || active)
-            bg = dark ? RGB(46, 59, 78) : RGB(230, 237, 250);
+            bg = nativeColors(dark).hover;
         if (item.itemState & ODS_SELECTED)
-            bg = dark ? RGB(63, 82, 112) : RGB(209, 223, 248);
+            bg = nativeColors(dark).iconPressed;
+        if (contrastMode && active) {
+            bg = GetSysColor(COLOR_HIGHLIGHT);
+            fg = GetSysColor(COLOR_HIGHLIGHTTEXT);
+        }
         bool associationButton = item.CtlID >= 150 && item.CtlID <= 154;
-        auto background = CreateSolidBrush((item.CtlID >= 202 && item.CtlID <= 205) ? (dark ? RGB(28, 34, 45) : RGB(255, 255, 255))
-                                           : item.CtlID >= 140 && item.CtlID <= 142 ? RGB(255, 0, 255)
-                                           : associationButton ? (dark ? RGB(28, 34, 45) : RGB(255, 255, 255))
-                                           : dark              ? RGB(16, 19, 25)
-                                                               : RGB(250, 251, 253));
+        auto background =
+            CreateSolidBrush((item.CtlID >= 202 && item.CtlID <= 205) ? (nativeColors(dark).panel)
+                             : item.CtlID >= 140 && item.CtlID <= 142 ? RGB(255, 0, 255)
+                             : associationButton                      ? (nativeColors(dark).panel)
+                                                                      : nativeColors(dark).background);
         FillRect(dc, &r, background);
         DeleteObject(background);
         auto b = CreateSolidBrush(bg);
         auto pen = CreatePen(PS_SOLID, 1,
-                             focus               ? (dark ? RGB(144, 185, 255) : RGB(39, 95, 199))
-                             : associationButton ? (dark ? RGB(48, 58, 73) : RGB(220, 226, 235))
-                                                 : bg);
+                             focus                               ? (nativeColors(dark).accent)
+                             : associationButton || contrastMode ? nativeColors(dark).border
+                                                                 : bg);
         auto ob = SelectObject(dc, b), op = SelectObject(dc, pen);
         RoundRect(dc, 1, 1, r.right - 1, r.bottom - 1, (int)(10 * scale()), (int)(10 * scale()));
         SelectObject(dc, ob);
@@ -4550,8 +4887,7 @@ In the **three-dot menu**:
             GetWindowTextW(item.hwndItem, label, 64);
             auto font = SelectObject(dc, uiFont);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(
-                dc, IsWindowEnabled(item.hwndItem) ? fg : (dark ? RGB(146, 158, 175) : RGB(102, 117, 138)));
+            SetTextColor(dc, IsWindowEnabled(item.hwndItem) ? fg : (nativeColors(dark).muted));
             DrawTextW(dc, label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, font);
             break;
@@ -4614,11 +4950,16 @@ In the **three-dot menu**:
             path({{5, -7}, {-3, 0}, {5, 7}});
             break;
         case 202:
-            path({{-6, 3}, {0, -3}, {6, 3}}); break;
+            path({{-6, 3}, {0, -3}, {6, 3}});
+            break;
         case 203:
-            path({{-6, -3}, {0, 3}, {6, -3}}); break;
+            path({{-6, -3}, {0, 3}, {6, -3}});
+            break;
         case 205:
-            path({{-7, -5}, {7, -5}}); path({{-7, 0}, {7, 0}}); path({{-7, 5}, {7, 5}}); break;
+            path({{-7, -5}, {7, -5}});
+            path({{-7, 0}, {7, 0}});
+            path({{-7, 5}, {7, 5}});
+            break;
         case 107:
         case 204:
             path({{-6, -6}, {6, 6}});
@@ -4634,7 +4975,14 @@ In the **three-dot menu**:
         DeleteDC(dc);
     }
     void timer() {
-        reap();
+        // A full Windows message queue can reject a worker's wake-up. Its
+        // result remains owned by the job until consumed or cancelled.
+        if (auto result = loadingJob.take())
+            loaded(std::move(result));
+        if (auto result = findJob.take())
+            searchResult(std::move(result));
+        if (auto result = countJob.take())
+            countResult(std::move(result));
         measureAhead();
     }
     void measureAhead(bool bounded = true) {
@@ -4661,1363 +5009,11 @@ In the **three-dot menu**:
         }
     }
 #ifdef VMD_TESTING
-    static LRESULT CALLBACK searchCharProbe(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
-                                            DWORD_PTR data) {
-        if (msg == WM_CHAR)
-            ++*(unsigned *)data;
-        return DefSubclassProc(window, msg, wp, lp);
-    }
-    void verifyUi() {
-        auto check = [&](bool ok, const char *name) {
-            checksPassed &= ok;
-            std::ofstream out(std::filesystem::path(verifyFile), std::ios::app);
-            out << "{\"check\":\"" << name << "\",\"passed\":" << (ok ? "true" : "false") << "}\n";
-        };
-        switch (verifyStage++) {
-        case 0:
-            check(doc && !source && !loading, "formatted_default");
-            for (size_t i = 0; i < blocks().size(); ++i) {
-                auto &b = blocks()[i];
-                if (b.kind == Kind::Table && doc->path.filename() == L"markdown-table-images.md") {
-                    unsigned expectedImages = 0;
-                    bool waiting = false;
-                    for (const auto &cell : b.cells)
-                        if (cell.content)
-                            visitBlocks(*cell.content, [&](const Block &child) {
-                                if (child.image) {
-                                    ++expectedImages;
-                                    waiting |= !images->get(child.image->source(dark), doc->path.wstring());
-                                }
-                                return true;
-                            });
-                    if (waiting) {
-                        --verifyStage;
-                        return;
-                    }
-                    auto &rendered = layout(i);
-                    unsigned bitmaps = 0;
-                    bool links = true;
-                    double savedScroll = scroll;
-                    scroll = heights.before(i);
-                    for (const auto &part : rendered.parts)
-                        if (part.bitmap) {
-                            ++bitmaps;
-                            links &= linkAt(documentLeft() + part.x + part.width / 2,
-                                            top + part.y + part.height / 2) == L"https://example.com/table";
-                        }
-                    scroll = savedScroll;
-                    check(expectedImages == 1 && bitmaps == expectedImages,
-                          "markdown_table_images_render_inside_their_rows");
-                    check(links, "markdown_table_image_links_hit_their_destinations");
-                }
-                if (b.kind == Kind::Heading && text().substr(b.start, b.length) == L"Statistics") {
-                    auto &heading = layout(i);
-                    bool adjacent = i + 1 < blocks().size() && blocks()[i + 1].image;
-                    check(adjacent, "statistics_badges_immediately_follow_heading");
-                    if (adjacent) {
-                        auto &badges = layout(i + 1);
-                        float firstY = badges.parts.empty() ? 0.f : badges.parts.front().y;
-                        check(heading.parts.size() == 1 && firstY == 0.f &&
-                                  std::abs(heading.height - heading.parts.front().height - 14 * zoom) < .01f,
-                              "statistics_badges_have_only_normal_heading_spacing");
-                    }
-                }
-                if (b.image && b.image->inlineImages && doc->path.filename() == L"inline-images.md") {
-                    for (auto &child : *b.image->inlineImages)
-                        if (!images->get(child.image->source(dark), doc->path.wstring())) {
-                            --verifyStage;
-                            return;
-                        }
-                    auto wide = nativeLayout(b, 1200);
-                    auto narrow = nativeLayout(b, 240);
-                    check(wide.parts.size() == 7 &&
-                              std::all_of(wide.parts.begin(), wide.parts.end(),
-                                          [](const Part &p) { return p.bitmap && p.y == 0; }),
-                          "linked_badges_share_one_row_when_they_fit");
-                    check(narrow.parts.size() == 7 && narrow.parts.back().y > 0 &&
-                              std::all_of(
-                                  narrow.parts.begin(), narrow.parts.end(),
-                                  [](const Part &p) { return p.bitmap && p.x >= 0 && p.x + p.width <= 240; }),
-                          "linked_badges_wrap_within_available_width");
-                    auto &rendered = layout(i);
-                    double savedScroll = scroll;
-                    scroll = heights.before(i);
-                    bool links = rendered.parts.size() == b.image->inlineImages->size();
-                    for (size_t badge = 0; links && badge < rendered.parts.size(); ++badge) {
-                        auto &part = rendered.parts[badge];
-                        auto &child = (*b.image->inlineImages)[badge];
-                        links &= !child.runs.empty() &&
-                                 linkAt(documentLeft() + part.x + part.width / 2,
-                                        top + part.y + part.height / 2) == child.runs.front().link;
-                    }
-                    check(links, "each_inline_badge_hits_its_own_link");
-                    scroll = savedScroll;
-                    float savedZoom = zoom, savedDpi = dpi;
-                    bool sharp = true, waiting = false;
-                    for (float testDpi : {96.f, 120.f, 144.f, 192.f}) {
-                        for (float factor : {.75f, 1.f, 1.5f, 2.f}) {
-                            dpi = testDpi;
-                            zoom = factor;
-                            auto badge = nativeLayout(b.image->inlineImages->front(), 1200);
-                            waiting |= badge.imagePending;
-                            if (badge.bitmap) {
-                                auto pixels = badge.bitmap->GetPixelSize();
-                                sharp &= pixels.width >= (badge.width - badge.left) * dpi / 96.f &&
-                                         pixels.height >= (badge.height - 18 * zoom) * dpi / 96.f;
-                            } else
-                                sharp = false;
-                        }
-                    }
-                    zoom = savedZoom;
-                    dpi = savedDpi;
-                    if (waiting) {
-                        --verifyStage;
-                        return;
-                    }
-                    check(sharp, "svg_badge_bitmap_covers_dpi_and_zoom_without_changing_layout_size");
-                }
-                if (b.image && (!b.image->lightUrl.empty() || !b.image->darkUrl.empty())) {
-                    auto image = images->get(b.image->source(dark), doc->path.wstring());
-                    if (!image) {
-                        --verifyStage;
-                        return;
-                    }
-                    auto &l = layout(i);
-                    check(image->ready && l.bitmap, "picture_selected_source_decodes_and_renders");
-                }
-                if (b.kind != Kind::Image || !b.image || !b.image->width || !b.image->height)
-                    continue;
-                auto image = images->get(b.image->source(dark), doc->path.wstring());
-                if (!image) {
-                    --verifyStage;
-                    return;
-                }
-                float savedZoom = zoom;
-                for (float factor : {.5f, 1.f, 2.f}) {
-                    zoom = factor;
-                    clearLayouts();
-                    auto &l = layout(i);
-                    auto bounds = blockBounds(i, l, 0);
-                    float fit =
-                        std::min(1.f, std::max(80.f, contentWidth() - l.left) / (b.image->width * zoom));
-                    check(l.bitmap &&
-                              std::abs(bounds.right - bounds.left - b.image->width * zoom * fit) < .01f &&
-                              std::abs(bounds.bottom - bounds.top - b.image->height * zoom * fit) < .01f,
-                          "html_image_bitmap_bounds_respect_dimensions_and_zoom");
-                }
-                zoom = savedZoom;
-                resetLayout(false);
-            }
-            {
-                float right = 0;
-                clearLayouts();
-                for (size_t i = 0; i < std::min<size_t>(64, blocks().size()); ++i)
-                    right = std::max(right, left() + layout(i).width);
-                bars();
-                check(right > width || maxWidth <= width,
-                      "fitting_document_does_not_scroll_empty_right_margin");
-            }
-            {
-                auto popup = createMenu();
-                check(GetMenuItemCount(popup) == 20, "file_operations_menu_items");
-                auto automatic = std::find_if(menuRows.begin(), menuRows.end(),
-                                              [](const MenuRow &row) { return row.id == 126; });
-                check(automatic != menuRows.end() && automatic->text == L"Automatic updates" &&
-                          !automatic->checked,
-                      "automatic_updates_default_unchecked");
-                bool rowsValid = true;
-                for (auto &row : menuRows) {
-                    MEASUREITEMSTRUCT measure{};
-                    measure.itemData = (ULONG_PTR)&row;
-                    measureMenu(measure);
-                    rowsValid &= measure.itemHeight > 0;
-                    if (row.id >= 130 && row.id <= 134)
-                        rowsValid &= row.enabled;
-                }
-                check(rowsValid, "menu_dpi_measurements_and_enabled_file_actions");
-                DestroyMenu(popup);
-                command(126);
-                popup = createMenu();
-                automatic = std::find_if(menuRows.begin(), menuRows.end(),
-                                         [](const MenuRow &row) { return row.id == 126; });
-                check(prefs.automaticUpdates && automatic != menuRows.end() && automatic->checked,
-                      "automatic_updates_menu_toggles_on");
-                DestroyMenu(popup);
-                command(126);
-                check(!prefs.automaticUpdates && !updateTimerStarted,
-                      "automatic_updates_unticking_cancels_schedule");
-                auto current = doc;
-                doc.reset();
-                popup = createMenu();
-                bool disabled = true;
-                for (auto &row : menuRows)
-                    if (row.id >= 130 && row.id <= 134)
-                        disabled &= !row.enabled;
-                check(disabled, "file_actions_disabled_without_document");
-                DestroyMenu(popup);
-                ValidateRect(canvas, nullptr);
-                message(WM_SIZE, SIZE_RESTORED, 0);
-                check(GetUpdateRect(canvas, nullptr, FALSE) != FALSE,
-                      "empty_view_resize_requests_document_repaint");
-                doc = std::move(current);
-                resetLayout();
-            }
-            for (size_t i = 0; i < blocks().size(); ++i) {
-                auto &row = blocks()[i];
-                if (row.kind != Kind::Table || std::none_of(row.cells.begin(), row.cells.end(),
-                                                            [](const Cell &cell) { return !!cell.content; }))
-                    continue;
-                size_t readyImages = 0;
-                bool pending = false;
-                std::function<void(const Block &)> inspect = [&](const Block &child) {
-                    if (child.image) {
-                        auto image = images->get(child.image->source(dark), doc->path.wstring());
-                        pending |= !image;
-                        readyImages += image && image->ready ? 1 : 0;
-                    }
-                    for (auto &cell : child.cells)
-                        if (cell.content)
-                            for (auto &nested : *cell.content)
-                                inspect(nested);
-                };
-                inspect(row);
-                if (pending) {
-                    --verifyStage;
-                    return;
-                }
-                auto &rendered = layout(i);
-                auto bitmaps = std::count_if(rendered.parts.begin(), rendered.parts.end(),
-                                             [](const Part &part) { return !!part.bitmap; });
-                check((size_t)bitmaps == readyImages, "html_cell_images_render_inside_their_table");
-                check(rendered.cellEdges.size() == row.cells.size(), "html_table_keeps_cell_boundaries");
-                bool contained = true;
-                for (auto &part : rendered.parts)
-                    contained &= part.x >= rendered.left - .1f &&
-                                 part.x + part.width <= rendered.width + .1f && part.y >= 0 &&
-                                 part.y + part.height <= rendered.height + .1f;
-                check(contained, "html_nested_content_stays_inside_table_bounds");
-                if (row.table && row.cells.size() <= 256) {
-                    bool geometry = rendered.tableBorders.size() >= row.cells.size() + 1;
-                    auto first = rendered.tableBorders.size() - row.cells.size() - 1;
-                    for (size_t a = 0; geometry && a < row.cells.size(); ++a) {
-                        auto rect = rendered.tableBorders[first + a];
-                        geometry &= rect.left >= rendered.left - .1f && rect.right <= rendered.width + .1f &&
-                                    rect.top >= 0 && rect.bottom <= rendered.height + .1f;
-                        for (size_t b = a + 1; b < row.cells.size(); ++b) {
-                            auto other = rendered.tableBorders[first + b];
-                            if (row.cells[a].row == row.cells[b].row)
-                                geometry &= std::abs(rect.top - other.top) < .1f;
-                            if (row.cells[a].column == row.cells[b].column)
-                                geometry &= std::abs(rect.left - other.left) < .1f;
-                            if (!row.table->overlap)
-                                geometry &=
-                                    std::min(rect.right, other.right) - std::max(rect.left, other.left) <
-                                        .1f ||
-                                    std::min(rect.bottom, other.bottom) - std::max(rect.top, other.top) < .1f;
-                        }
-                    }
-                    check(geometry, "html_spans_share_grid_boundaries_without_internal_cell_overlap");
-                    if (geometry) {
-                        float footerTop = 1e20f, bodyBottom = 0;
-                        for (size_t a = 0; a < row.cells.size(); ++a) {
-                            auto &cell = row.cells[a];
-                            auto group =
-                                std::find_if(row.table->groups.begin(), row.table->groups.end(),
-                                             [&](const TableRowGroup &g) {
-                                                 return cell.row >= g.first && cell.row < g.first + g.rows;
-                                             });
-                            auto rect = rendered.tableBorders[first + a];
-                            if (group != row.table->groups.end() && group->section == TableSection::Foot)
-                                footerTop = std::min(footerTop, rect.top);
-                            else
-                                bodyBottom = std::max(bodyBottom, rect.bottom);
-                        }
-                        if (footerTop < 1e20f)
-                            check(footerTop >= bodyBottom - .1f, "html_footer_renders_below_body");
-                    }
-                }
-            }
-            check(fullscreen, "fullscreen_default");
-            if (fullscreen)
-                toggleFullscreen();
-            check(!(GetWindowLongW(hwnd, GWL_STYLE) & (WS_VSCROLL | WS_HSCROLL)),
-                  "no_native_scrollbar_resize_cycle");
-            check(IsWindowVisible(buttons[0]) != FALSE, "toolbar_visible");
-            {
-                RECT originalBounds;
-                GetWindowRect(hwnd, &originalBounds);
-                auto originalDpi = dpi;
-                auto originalDocument = doc;
-                auto originalTheme = dark;
-                auto originalAnchor = anchor, originalCaret = caret;
-                anchor = 1;
-                caret = 3;
-                for (bool full : {false, true}) {
-                    if (fullscreen != full)
-                        toggleFullscreen();
-                    for (UINT testDpi : {96u, 120u, 144u, 192u, 216u, 288u, 96u}) {
-                        LONG x = testDpi == 144 ? -1280 : 80;
-                        RECT suggested{x, 80, x + 1200, 900};
-                        auto previousUpdates = viewportUpdates;
-                        SendMessageW(hwnd, WM_DPICHANGED, MAKELONG(testDpi, testDpi), (LPARAM)&suggested);
-                        RECT client, control, zoomBounds;
-                        GetClientRect(hwnd, &client);
-                        GetWindowRect(buttons[0], &control);
-                        GetWindowRect(zoomPanel, &zoomBounds);
-                        POINT zoomPoint{zoomBounds.right, zoomBounds.bottom};
-                        ScreenToClient(hwnd, &zoomPoint);
-                        float targetX = 0, targetY = 0;
-                        if (target)
-                            target->GetDpi(&targetX, &targetY);
-                        check(dpi == testDpi && viewportUpdates > previousUpdates &&
-                                  std::abs(width - (client.right / scale() - 12)) < .01f &&
-                                  control.right - control.left == (int)(34 * scale()) &&
-                                  zoomPoint.x < client.right && zoomPoint.y < client.bottom &&
-                                  (!target || (targetX == testDpi && targetY == testDpi)),
-                              full ? "simulated_fullscreen_dpi_geometry" : "simulated_windowed_dpi_geometry");
-                        check(doc == originalDocument && anchor == 1 && caret == 3 && dark == originalTheme,
-                              "simulated_dpi_preserves_document_selection_and_theme");
-                        RECT searchBounds;
-                        GetWindowRect(search, &searchBounds);
-                        MapWindowPoints(nullptr, hwnd, (POINT *)&searchBounds, 2);
-                        check(!IsWindowVisible(search) || (searchBounds.left >= 28 * scale() &&
-                                  searchBounds.right <=
-                                      (28 + searchBoxWidth() - searchCountWidth()) * scale() &&
-                                  searchBounds.top >= searchY() * scale() && searchBounds.bottom <= (searchY() + 34) * scale()),
-                              "search_edit_right_edge_stays_inside_rounded_field_at_each_dpi");
-                        double sum = 0;
-                        bool indexValid = true;
-                        for (size_t i = 0; i < heights.values.size(); ++i) {
-                            indexValid &= std::abs(heights.before(i) - sum) < .001;
-                            sum += heights.values[i];
-                        }
-                        check(indexValid && std::abs(heights.total() - sum) < .001,
-                              "linear_height_index_matches_prefix_sums_after_dpi_change");
-                    }
-                }
-                if (fullscreen)
-                    toggleFullscreen();
-                SendMessageW(hwnd, WM_DPICHANGED, MAKELONG((UINT)originalDpi, (UINT)originalDpi),
-                             (LPARAM)&originalBounds);
-                anchor = originalAnchor;
-                caret = originalCaret;
-            }
-
-            command(102);
-            break;
-        case 1:
-            check(source && text() == doc->source, "exact_readonly_source");
-            SendMessageW(hwnd, WM_CHAR, 'X', 0);
-            check(text() == doc->source, "typing_does_not_edit");
-            command(102);
-            command(103);
-            break;
-        case 2:
-            check(!source && dark == (prefs.theme == 1), "view_and_theme_toggle");
-            for (size_t i = 0; i < blocks().size(); ++i) {
-                auto &b = blocks()[i];
-                if (b.image && (!b.image->lightUrl.empty() || !b.image->darkUrl.empty())) {
-                    auto image = images->get(b.image->source(dark), doc->path.wstring());
-                    if (!image) {
-                        --verifyStage;
-                        return;
-                    }
-                    check(image->ready && layout(i).bitmap, "picture_renders_after_theme_switch");
-                }
-            }
-            check((COLORREF)SendMessageW(tooltip, TTM_GETTIPBKCOLOR, 0, 0) ==
-                          (dark ? RGB(28, 34, 45) : RGB(255, 255, 255)) &&
-                      (COLORREF)SendMessageW(tooltip, TTM_GETTIPTEXTCOLOR, 0, 0) ==
-                          (dark ? RGB(229, 233, 240) : RGB(32, 41, 56)) &&
-                      (HFONT)SendMessageW(tooltip, WM_GETFONT, 0, 0) == uiFont,
-                  "tooltip_uses_current_theme_and_dpi_font");
-            {
-                auto original = doc;
-                bool originalTheme = dark;
-                doc = std::make_shared<Document>(
-                    parse(L"[Example link](https://example.com/path) plain <u>underlined</u>\n"));
-                for (bool theme : {false, true}) {
-                    dark = theme;
-                    resetLayout(false);
-                    scroll = 0;
-                    horizontal = 0;
-                    auto &part = layout(0).parts.front();
-                    BOOL underlined = TRUE, explicitUnderline = FALSE;
-                    part.layout->GetUnderline(0, &underlined);
-                    part.layout->GetUnderline((UINT32)doc->text.find(L"underlined"), &explicitUnderline);
-                    check(!underlined && explicitUnderline,
-                          theme ? "dark_links_have_no_underline_and_preserve_explicit_underline"
-                                : "light_links_have_no_underline_and_preserve_explicit_underline");
-                    FLOAT x = 0, y = 0;
-                    DWRITE_HIT_TEST_METRICS metrics{};
-                    part.layout->HitTestTextPosition(0, FALSE, &x, &y, &metrics);
-                    x += documentLeft() + part.x + metrics.width / 2;
-                    y += top + part.y + metrics.height / 2;
-                    check(linkAt(x, y) == L"https://example.com/path" &&
-                              documentCursor(x, y) == LoadCursorW(nullptr, IDC_HAND) &&
-                              linkAt(width - 2, y).empty(),
-                          theme ? "dark_link_hover_hits_glyphs_only" : "light_link_hover_hits_glyphs_only");
-                    hoverLink(linkAt(x, y));
-                    check(hoveredLink == L"https://example.com/path", "link_hover_shows_destination");
-                    invalidate();
-                    UpdateWindow(canvas);
-                    canvasProc(canvas, WM_MOUSELEAVE, 0, 0);
-                    check(hoveredLink.empty(), "link_destination_clears_on_mouse_leave");
-                    // Exercise the native popup through the canvas, without opening any destination.
-                    KillTimer(hwnd, 10);
-                    auto savedAnchor = anchor, savedCaret = caret;
-                    POINT point{(LONG)((x + canvasLeft) * scale()), (LONG)(y * scale())};
-                    ClientToScreen(hwnd, &point);
-                    for (const auto &destination : {L"https://example.com/path", L"src/document.h",
-                                                    L"#heading", L"docs/\u00e5 file.md"}) {
-                        doc->blocks.front().runs.front().link = destination;
-                        SetTimer(hwnd, 20, 30, [](HWND window, UINT, UINT_PTR timer, DWORD) {
-                            KillTimer(window, timer);
-                            PostMessageW(window, WM_KEYDOWN, VK_DOWN, 0);
-                            PostMessageW(window, WM_KEYDOWN, VK_RETURN, 0);
-                        });
-                        SetTimer(hwnd, 21, 2000, [](HWND window, UINT, UINT_PTR timer, DWORD) {
-                            KillTimer(window, timer);
-                            EndMenu();
-                        });
-                        canvasProc(canvas, WM_CONTEXTMENU, (WPARAM)canvas,
-                                   MAKELPARAM(point.x, point.y));
-                        KillTimer(hwnd, 20);
-                        KillTimer(hwnd, 21);
-                        std::wstring copied;
-                        if (OpenClipboard(hwnd)) {
-                            if (auto data = GetClipboardData(CF_UNICODETEXT))
-                                if (auto value = (const wchar_t *)GlobalLock(data)) {
-                                    copied = value;
-                                    GlobalUnlock(data);
-                                }
-                            CloseClipboard();
-                        }
-                        check(copied == destination && notice == L"Link copied." &&
-                                  anchor == savedAnchor && caret == savedCaret && scroll == 0,
-                              theme ? "dark_context_menu_copies_exact_link_without_navigation"
-                                    : "light_context_menu_copies_exact_link_without_navigation");
-                    }
-                    doc->blocks.front().runs.front().link = L"https://example.com/path";
-                    notice.clear();
-                    SetTimer(hwnd, 10, 120, nullptr);
-                    source = true;
-                    check(linkAt(x, y).empty(), "source_view_does_not_preview_links");
-                    source = false;
-                }
-                {
-                    auto savedAnchor = anchor, savedCaret = caret;
-                    auto savedRawBlocks = std::move(rawBlocks);
-                    auto readClipboard = [&] {
-                        std::wstring result;
-                        if (OpenClipboard(hwnd)) {
-                            if (auto data = GetClipboardData(CF_UNICODETEXT))
-                                if (auto value = (const wchar_t *)GlobalLock(data)) {
-                                    result = value;
-                                    GlobalUnlock(data);
-                                }
-                            CloseClipboard();
-                        }
-                        return result;
-                    };
-                    auto rightClick = [&](float x, float y) {
-                        POINT point{(LONG)((x + canvasLeft) * scale()), (LONG)(y * scale())};
-                        ClientToScreen(hwnd, &point);
-                        canvasProc(canvas, WM_CONTEXTMENU, (WPARAM)canvas, MAKELPARAM(point.x, point.y));
-                    };
-                    std::wstring input = L"[\u00e5 link](https://example.com) ";
-                    for (int i = 0; i < 150; ++i)
-                        input += L"wrapped text ";
-                    input += L"\n\nSecond paragraph.\n";
-                    doc = std::make_shared<Document>(parse(input));
-                    rawBlocks = sourceBlocks(doc->source);
-                    for (bool raw : {false, true}) {
-                        source = raw;
-                        resetLayout(false);
-                        scroll = 6;
-                        horizontal = 0;
-                        anchor = (uint32_t)text().size();
-                        caret = 0;
-                        auto expected = text();
-                        auto &part = layout(0).parts.front();
-                        FLOAT x = 0, y = 0;
-                        DWRITE_HIT_TEST_METRICS metrics{};
-                        part.layout->HitTestTextPosition(0, FALSE, &x, &y, &metrics);
-                        x += documentLeft() + part.x + metrics.width / 2;
-                        y += top + part.y + metrics.height / 2 - (float)scroll;
-
-                        BYTE keys[256]{};
-                        GetKeyboardState(keys);
-                        auto control = keys[VK_CONTROL];
-                        keys[VK_CONTROL] = 0x80;
-                        SetKeyboardState(keys);
-                        SendMessageW(hwnd, WM_KEYDOWN, 'C', 0);
-                        keys[VK_CONTROL] = control;
-                        SetKeyboardState(keys);
-                        check(readClipboard() == expected && notice == copiedSelectionNotice,
-                              raw ? "source_ctrl_c_copies_selection" : "reader_ctrl_c_copies_selection");
-
-                        check(copyText(hwnd, L"sentinel"), "selection_copy_sets_clipboard_sentinel");
-                        rightClick(2, y);
-                        check(readClipboard() == L"sentinel", "selection_right_click_ignores_margin");
-                        auto firstDeadline = GetTickCount64() + 1;
-                        copiedSelectionUntil = firstDeadline;
-                        rightClick(x, y);
-                        SendMessageW(hwnd, WM_TIMER, 24, 0);
-                        check(readClipboard() == expected && notice == copiedSelectionNotice &&
-                                  anchor == expected.size() && caret == 0 && copiedSelectionUntil > firstDeadline,
-                              raw ? "source_right_click_copies_selection" : "reader_right_click_copies_selected_link_text");
-
-                        copiedSelectionUntil = 0;
-                        SendMessageW(hwnd, WM_TIMER, 24, 0);
-                        check(notice.empty(), "selection_copy_notice_expires");
-
-                        // A second thread holds the clipboard while the reader tries to copy.
-                        auto locked = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-                        auto release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-                        bool clipboardLocked = false;
-                        std::thread holder([&] {
-                            clipboardLocked = OpenClipboard(nullptr) != FALSE;
-                            SetEvent(locked);
-                            WaitForSingleObject(release, INFINITE);
-                            if (clipboardLocked)
-                                CloseClipboard();
-                        });
-                        WaitForSingleObject(locked, INFINITE);
-                        rightClick(x, y);
-                        SetEvent(release);
-                        holder.join();
-                        CloseHandle(release);
-                        CloseHandle(locked);
-                        check(clipboardLocked && notice == L"The clipboard is unavailable. Try again." &&
-                                  readClipboard() == expected, "selection_copy_reports_clipboard_failure");
-                        notice.clear();
-                    }
-                    source = false;
-                    rawBlocks = std::move(savedRawBlocks);
-                    anchor = savedAnchor;
-                    caret = savedCaret;
-                }
-                dark = originalTheme;
-                doc = original;
-                resetLayout(false);
-            }
-            {
-                auto original = doc;
-                const double originalScroll = 10;
-                doc =
-                    std::make_shared<Document>(parse(L"<table><tr><td>Before<hr>After</td></tr></table>\n"));
-                resetLayout(false);
-                auto &ruledCell = layout(0);
-                check(std::count_if(ruledCell.parts.begin(), ruledCell.parts.end(),
-                                    [](const Part &p) { return !p.layout && !p.bitmap && p.width > 0; }) == 1,
-                      "rich_cell_retains_horizontal_rule_geometry");
-                std::wstring mappedSource;
-                for (unsigned line = 0; line < 300; ++line)
-                    mappedSource += L"Paragraph.\n\n";
-                mappedSource += std::wstring(6000, L'x');
-                doc = std::make_shared<Document>(parse(mappedSource, nullptr, 0xffffffff, true));
-                resetLayout(false);
-                auto lastBlock = doc->blocks.size() - 1;
-                layout(lastBlock);
-                scroll = heights.before(lastBlock) + heights.values[lastBlock] / 2;
-                double mappedPosition = previewSourcePosition();
-                doc->source.clear();
-                for (wchar_t c : mappedSource) {
-                    if (c == L'\n')
-                        doc->source += L'\r';
-                    doc->source += c;
-                }
-                check(previewSourcePosition() == mappedPosition &&
-                          doc->sourceMapLength == mappedSource.size(),
-                      "saved_crlf_source_preserves_editor_coordinate_mapping");
-                doc = std::make_shared<Document>(
-                    parse(L"Normal <sub>Windows host pairing screen</sub> after\n"));
-                resetLayout(false);
-                auto &caption = layout(0).parts.front();
-                float normalSize = 0, captionSize = 0, afterSize = 0;
-                caption.layout->GetFontSize(0, &normalSize);
-                caption.layout->GetFontSize(7, &captionSize);
-                caption.layout->GetFontSize((UINT32)doc->text.find(L"after"), &afterSize);
-                check(std::abs(captionSize - normalSize * .75f) < .01f && afterSize == normalSize,
-                      "sub_caption_is_smaller_and_restores_following_text_size");
-                doc = original;
-                clearLayouts();
-                auto &readableBlock = plainLayout(0);
-                uint32_t readableCharacters = 0;
-                for (auto &part : readableBlock.parts)
-                    readableCharacters += part.length;
-                check(readableBlock.plain && !source && readableCharacters == doc->blocks.front().length,
-                      "local_plain_fallback_preserves_formatted_view_and_block_text");
-                auto tableFallback = std::make_shared<Document>();
-                tableFallback->text = L"first omitted second";
-                Block tableBlock;
-                tableBlock.kind = Kind::Table;
-                tableBlock.length = (uint32_t)tableFallback->text.size();
-                tableBlock.cells = {{0, 5}, {14, 6}};
-                tableFallback->blocks.push_back(std::move(tableBlock));
-                doc = tableFallback;
-                resetLayout(false);
-                auto &readableTable = plainLayout(0);
-                check(readableTable.parts.size() == 2 && readableTable.parts[0].start == 0 &&
-                          readableTable.parts[0].length == 5 && readableTable.parts[1].start == 14 &&
-                          readableTable.parts[1].length == 6,
-                      "table_fallback_preserves_disjoint_cell_ranges");
-                auto emergency = std::make_shared<Document>();
-                emergency->source = L"# Original title\n\nComplete readable content.";
-                emergency->plainSource = true;
-                emergency->blocks = sourceBlocks(emergency->source);
-                for (auto &block : emergency->blocks)
-                    block.kind = Kind::Paragraph;
-                doc = emergency;
-                resetLayout(false);
-                check(!source && text() == emergency->source && !layout(0).parts.empty(),
-                      "parser_fallback_stays_in_reading_view_with_complete_text");
-                doc = original;
-                resetLayout(false);
-                {
-                    float savedWidth = width, savedZoom = zoom;
-                    width = 900;
-                    zoom = 1;
-                    doc = std::make_shared<Document>(
-                        parse(L"Full installer: `VolturaAir-Setup-<version>-win-x64-full.exe` includes "
-                              L"runtimes.\n"));
-                    resetLayout(false);
-                    auto &inlinePart = layout(0).parts.front();
-                    check(inlinePart.inlineCode.size() == 1 && inlinePart.keycaps.empty(),
-                          "single_backtick_code_has_one_background_inside_prose");
-                    auto originalText = doc->text;
-                    source = true;
-                    resetLayout(false);
-                    check(layout(0).parts.front().inlineCode.empty(),
-                          "source_view_has_no_inline_code_background");
-                    source = false;
-                    width = 320;
-                    zoom = 1.5f;
-                    resetLayout(false);
-                    auto &wrappedInline = layout(0).parts.front();
-                    bool bounded = wrappedInline.inlineCode.size() > 1;
-                    for (auto rect : wrappedInline.inlineCode)
-                        bounded &= rect.left >= -.01f && rect.right <= wrappedInline.width + .1f &&
-                                   rect.top >= 0 && rect.bottom <= wrappedInline.height + .1f;
-                    check(bounded && doc->text == originalText,
-                          "inline_code_background_wraps_at_zoom_without_changing_text");
-                    width = 900;
-                    zoom = 1;
-                    doc = std::make_shared<Document>(
-                        parse(L"```typescript\nconst value = 42; // sample\n```\n"));
-                    resetLayout(false);
-                    check(layout(0).parts.front().inlineCode.empty(),
-                          "fenced_code_keeps_its_existing_block_background");
-                    resetLayout(false);
-                    invalidate();
-                    UpdateWindow(canvas);
-                    check(codeButtons.size() == 1 && !layout(0).parts.front().codeTokens.empty(),
-                          "code_copy_button_and_syntax_tokens_render");
-                    if (!codeButtons.empty()) {
-                        auto r = codeButtons.front().bounds;
-                        float x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
-                        check(documentCursor(x, y) == LoadCursorW(nullptr, IDC_HAND),
-                              "code_copy_hand_cursor");
-                        auto point = MAKELPARAM((int)((x + canvasLeft) * scale()), (int)(y * scale()));
-                        message(WM_MOUSEMOVE, 0, point);
-                        message(WM_LBUTTONDOWN, 0, point);
-                        message(WM_LBUTTONUP, 0, point);
-                        bool exact = false;
-                        if (OpenClipboard(hwnd)) {
-                            if (auto data = GetClipboardData(CF_UNICODETEXT)) {
-                                if (auto value = (const wchar_t *)GlobalLock(data)) {
-                                    exact = std::wstring_view(value) == codeText(0);
-                                    GlobalUnlock(data);
-                                }
-                            }
-                            CloseClipboard();
-                        }
-                        check(exact && copiedCode == 0 && !dragging,
-                              "code_button_copies_exact_text_and_confirms");
-                        source = true;
-                        check(codeButtonAt(x, y) == SIZE_MAX, "source_view_has_no_code_copy_hit_target");
-                        source = false;
-                        canvasProc(canvas, WM_MOUSELEAVE, 0, 0);
-                        check(codePointerX == -1, "code_copy_tooltip_clears_on_leave");
-                    }
-                    width = 1700;
-                    zoom = 1;
-                    doc = std::make_shared<Document>(parse(L"```\n" + std::wstring(114, L'x') + L"\n```\n"));
-                    resetLayout(false);
-                    float right = left() + layout(0).width;
-                    bars();
-                    check(right > width - left() && right < width && maxWidth <= width,
-                          "code_fitting_in_centering_margin_needs_no_horizontal_scrollbar");
-                    for (float factor : {1.f, 2.f, 3.f}) {
-                        width = 900;
-                        zoom = factor;
-                        resetLayout(false);
-                        auto &code = layout(0);
-                        DWRITE_TEXT_METRICS metrics{};
-                        code.parts.front().layout->GetMetrics(&metrics);
-                        float textRight = code.parts.front().x + metrics.widthIncludingTrailingWhitespace;
-                        check(code.width >= contentWidth() && code.width >= textRight + 14 * zoom,
-                              "code_background_contains_unwrapped_text_and_zoomed_padding");
-                        horizontal = maxWidth;
-                        bars();
-                        check(documentLeft() + code.width <= width + .01f,
-                              "code_right_padding_is_reachable_by_horizontal_scrolling");
-                    }
-                    width = savedWidth;
-                    zoom = savedZoom;
-                    doc = original;
-                    resetLayout(false);
-                }
-                {
-                    float savedZoom = zoom;
-                    for (float factor : {.5f, 1.f, 2.f, 3.f}) {
-                        zoom = factor;
-                        doc = std::make_shared<Document>(
-                            parse(L"> | A | B |\n> | --- | --- |\n> | first | second |\n\n"
-                                  L"> ![Missing image](missing-layout-test.png)\n"));
-                        resetLayout(false);
-                        auto &table = layout(0);
-                        auto tableBounds = blockBounds(0, table, 0);
-                        check(std::abs(tableBounds.left - (documentLeft() + table.parts[0].x - 10 * zoom)) <
-                                  .01f,
-                              "nested_table_background_aligns_with_column_borders");
-                        size_t imageIndex = 0;
-                        while (imageIndex < blocks().size() && blocks()[imageIndex].kind != Kind::Image)
-                            ++imageIndex;
-                        check(imageIndex < blocks().size(), "quoted_image_fixture_contains_image");
-                        if (imageIndex == blocks().size())
-                            throw std::runtime_error("Image fixture missing");
-                        auto &image = layout(imageIndex);
-                        auto imageBounds = blockBounds(imageIndex, image, 0);
-                        check(std::abs(imageBounds.left - documentLeft() - 18 * zoom) < .01f,
-                              "quoted_image_respects_text_indentation");
-                        auto labelBounds = imageLabelBounds(imageBounds);
-                        check(std::abs(labelBounds.left - imageBounds.left - 14 * zoom) < .01f &&
-                                  std::abs(labelBounds.top - imageBounds.top - 12 * zoom) < .01f,
-                              "image_placeholder_label_scales_with_document_zoom");
-                        auto narrowLabel = imageLabelBounds(D2D1::RectF(0, 0, 80, 48 * zoom));
-                        check(narrowLabel.right > narrowLabel.left,
-                              "narrow_image_placeholder_retains_positive_label_width");
-                        std::wstring code = L"```\n";
-                        for (int line = 0; line < 130; ++line)
-                            code += std::wstring(63, L'x') + L"\n";
-                        code += std::wstring(120, L'y') + L"\n```\n";
-                        doc = std::make_shared<Document>(parse(std::move(code)));
-                        resetLayout(false);
-                        for (size_t n = 0; n < blocks().size(); ++n)
-                            layout(n);
-                        auto first = blockBounds(0, layout(0), 0);
-                        auto second = blockBounds(1, layout(1), layout(0).height);
-                        check(std::abs(first.right - second.right) < .01f,
-                              "segmented_code_background_has_consistent_right_edge");
-                        check(std::abs(first.bottom - second.top) < .01f,
-                              "segmented_code_background_has_no_internal_gap");
-                        check(codeText(0) == std::wstring_view(doc->text).substr(
-                                                 0, doc->blocks.back().start + doc->blocks.back().length),
-                              "code_copy_includes_all_segmented_parts");
-                    }
-                    zoom = savedZoom;
-                    doc = original;
-                    resetLayout(false);
-                }
-                std::wstring wideTable = L"|";
-                for (int column = 0; column < 16; ++column)
-                    wideTable += L" column " + std::to_wstring(column) + L" |";
-                wideTable += L"\n|";
-                for (int column = 0; column < 16; ++column)
-                    wideTable += L" --- |";
-                wideTable += L"\n";
-                doc = std::make_shared<Document>(parse(std::move(wideTable)));
-                resetLayout(false);
-                jump(doc->blocks.front().cells.back().start);
-                check(horizontal > 0, "search_reveals_match_in_horizontally_scrolled_table");
-                auto arrow = LoadCursorW(nullptr, IDC_ARROW), ibeam = LoadCursorW(nullptr, IDC_IBEAM);
-                check(scrollbarAt(30, height + 6) == 2 && documentCursor(30, height + 6) == arrow,
-                      "horizontal_scrollbar_uses_arrow_cursor");
-                check(documentCursor(30, top + 20) == ibeam, "document_text_keeps_selection_cursor");
-                scrollDrag = 2;
-                check(documentCursor(30, top + 20) == arrow, "scrollbar_drag_keeps_arrow_outside_track");
-                scrollDrag = 0;
-                horizontal = 0;
-                auto savedCaret = caret;
-                key(VK_RIGHT);
-                check(horizontal > 0 && caret == savedCaret, "right_arrow_scrolls_wide_content");
-                key(VK_LEFT);
-                check(horizontal == 0, "left_arrow_scrolls_back_and_clamps_at_start");
-                for (int n = 0; n < 100; ++n)
-                    key(VK_RIGHT);
-                check(horizontal <= std::max(0.f, maxWidth - width),
-                      "horizontal_arrow_scrolling_clamps_at_end");
-                doc = std::make_shared<Document>(
-                    parse(L"Paragraph before the table.\n\n| A | B |\n| --- | --- |\n| first | second |\n"));
-                resetLayout(false);
-                layout(0);
-                layout(1);
-                maxWidth = width + 100;
-                float originalLeft = documentLeft();
-                key(VK_RIGHT);
-                check(std::abs(documentLeft() - (originalLeft - horizontal)) < .001f,
-                      "paragraphs_and_tables_share_horizontal_document_origin");
-                const auto &paragraphPart = layout(0).parts.front();
-                FLOAT hitX, hitY;
-                DWRITE_HIT_TEST_METRICS hitMetrics{};
-                paragraphPart.layout->HitTestTextPosition(8, FALSE, &hitX, &hitY, &hitMetrics);
-                check(hit(documentLeft() + paragraphPart.x + hitX + hitMetrics.width * .25f,
-                          top + paragraphPart.y + hitY + hitMetrics.height * .5f) == paragraphPart.start + 8,
-                      "paragraph_selection_tracks_horizontal_scroll");
-                jump(paragraphPart.start);
-                check(horizontal == 0, "search_reveals_paragraph_after_horizontal_scroll");
-                doc = std::make_shared<Document>(
-                    parse(L"| A | B |\n| --- | --- |\n| first | second |\n| last | row |\n"));
-                resetLayout(false);
-                check(layout(0).tableGap == 0 && layout(1).tableGap == 0 && layout(2).tableGap == 14 * zoom,
-                      "table_rows_join_continuously_with_only_a_final_margin");
-                doc = original;
-                resetLayout(false);
-                scroll = originalScroll;
-                showAbout();
-                check(informationView && !source && doc->path.empty() &&
-                          doc->text.find(L"Open-source software") != std::wstring::npos,
-                      "about_is_formatted_themed_document");
-                check(heights.total() > height - top - bottom && IsWindowVisible(backButton),
-                      "about_has_scrollbar_and_back_control");
-                key(VK_ESCAPE);
-                check(!informationView && doc == original &&
-                          std::abs(scroll -
-                                   std::clamp(originalScroll, 0.,
-                                              std::max(0., heights.total() - (height - top - bottom)))) < 1,
-                      "about_escape_restores_document_and_position");
-                key(VK_F1);
-                check(informationView && !source && doc->path.empty() &&
-                          doc->text.find(L"Using Voltura Markdown") != std::wstring::npos &&
-                          doc->text.find(L"Find, copy and zoom") != std::wstring::npos &&
-                          IsWindowVisible(backButton),
-                      "f1_opens_formatted_help_with_back_control");
-                bool keycapGeometry = false;
-                for (size_t i = 0; i < blocks().size() && !keycapGeometry; ++i)
-                    for (auto &part : layout(i).parts)
-                        keycapGeometry |= !part.keycaps.empty();
-                check(keycapGeometry && doc->text.find(L"<kbd>") == std::wstring::npos,
-                      "help_keyboard_shortcuts_have_cached_keycap_geometry");
-                check(doc->text.find(L"Zoom in: press +") != std::wstring::npos &&
-                          doc->text.find(L"Zoom out: press -") != std::wstring::npos,
-                      "help_documents_plain_plus_and_minus_shortcuts");
-                zoomBy(1);
-                SendMessageW(hwnd, WM_CHAR, L'+', 1);
-                check(std::abs(zoom - 1.1f) < .001f, "help_zoom_character_handled");
-                showAbout();
-                key(VK_ESCAPE);
-                check(!informationView && doc == original &&
-                          std::abs(scroll -
-                                   std::clamp(originalScroll, 0.,
-                                              std::max(0., heights.total() - (height - top - bottom)))) < 1,
-                      "switching_help_to_about_preserves_original_reading_position");
-            }
-            {
-                // Exercise the same translation and dispatch sequence as the message loop.
-                // Modifier state is local to this test thread and restored after every input.
-                auto press = [&](HWND window, UINT vk, bool ctrl = false, bool shift = false,
-                                 bool alt = false) {
-                    BYTE savedKeys[256]{}, state[256]{};
-                    GetKeyboardState(savedKeys);
-                    state[VK_CONTROL] = ctrl ? 0x80 : 0;
-                    state[VK_SHIFT] = shift ? 0x80 : 0;
-                    state[VK_MENU] = alt ? 0x80 : 0;
-                    SetKeyboardState(state);
-                    MSG input{};
-                    input.hwnd = window;
-                    input.message = WM_KEYDOWN;
-                    input.wParam = vk;
-                    input.lParam = 1 | (MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) << 16);
-                    TranslateMessage(&input);
-                    DispatchMessageW(&input);
-                    MSG character{};
-                    while (PeekMessageW(&character, window, WM_CHAR, WM_CHAR, PM_REMOVE))
-                        DispatchMessageW(&character);
-                    SetKeyboardState(savedKeys);
-                };
-                zoomBy(1);
-                for (wchar_t symbol : {L'+', L'-'}) {
-                    SHORT mapping = VkKeyScanW(symbol);
-                    check(mapping != -1 && !(HIBYTE(mapping) & 6), "zoom_symbol_has_keyboard_mapping");
-                    if (mapping == -1 || (HIBYTE(mapping) & 6))
-                        continue;
-                    press(hwnd, LOBYTE(mapping), false, (HIBYTE(mapping) & 1) != 0);
-                    check(std::abs(zoom - (symbol == L'+' ? 1.1f : 1.f)) < .001f,
-                          symbol == L'+' ? "translated_main_keyboard_plus"
-                                         : "translated_main_keyboard_minus");
-                }
-                press(hwnd, VK_ADD);
-                check(std::abs(zoom - 1.1f) < .001f, "numeric_keypad_plus");
-                press(hwnd, VK_SUBTRACT);
-                check(zoom == 1.f, "numeric_keypad_minus");
-                press(hwnd, VK_OEM_PLUS, true, true);
-                check(std::abs(zoom - 1.1f) < .001f, "ctrl_plus_zooms_exactly_once");
-                press(hwnd, VK_SUBTRACT, true);
-                check(zoom == 1.f, "ctrl_keypad_minus_zooms_exactly_once");
-                press(hwnd, VK_ADD, true);
-                check(std::abs(zoom - 1.1f) < .001f, "ctrl_keypad_plus_zooms_exactly_once");
-                press(hwnd, VK_OEM_MINUS, true);
-                check(zoom == 1.f, "ctrl_minus_zooms_exactly_once");
-                zoomBy(1.2f);
-                press(hwnd, '0', true);
-                check(zoom == 1.f, "ctrl_zero_still_resets_zoom");
-                {
-                    BYTE savedKeys[256]{}, state[256]{};
-                    GetKeyboardState(savedKeys);
-                    state[VK_MENU] = 0x80;
-                    SetKeyboardState(state);
-                    SendMessageW(hwnd, WM_CHAR, L'+', 1);
-                    SendMessageW(hwnd, WM_CHAR, L'-', 1);
-                    SetKeyboardState(savedKeys);
-                    check(zoom == 1.f, "alt_characters_do_not_zoom");
-                }
-                SendMessageW(hwnd, WM_CHAR, L'=', 1);
-                check(zoom == 1.f, "equals_is_not_a_zoom_alias");
-                for (auto control : {buttons[0], zoomButtons[0], backButton}) {
-                    SetFocus(control);
-                    SendMessageW(control, WM_CHAR, L'+', 1);
-                    check(std::abs(zoom - 1.1f) < .001f, "control_focus_plus_zooms");
-                    SendMessageW(control, WM_CHAR, L'-', 1);
-                }
-                toggleSource();
-                for (auto control : {hwnd, buttons[2], zoomButtons[0]}) {
-                    SetFocus(control);
-                    zoomBy(1);
-                    auto originalHeight = layout(0).parts.front().height;
-                    auto originalWidth = layout(0).width;
-                    for (wchar_t symbol : {L'+', L'-'}) {
-                        SHORT mapping = VkKeyScanW(symbol);
-                        if (mapping == -1 || (HIBYTE(mapping) & 6))
-                            continue;
-                        press(control, LOBYTE(mapping), false, (HIBYTE(mapping) & 1) != 0);
-                        check(source && std::abs(zoom - (symbol == L'+' ? 1.1f : 1.f)) < .001f,
-                              "source_translated_keyboard_zoom_once_with_document_or_control_focus");
-                        auto &measured = layout(0);
-                        check(symbol == L'+'
-                                  ? measured.parts.front().height > originalHeight &&
-                                        measured.width > originalWidth
-                                  : std::abs(measured.parts.front().height - originalHeight) < .01f &&
-                                        std::abs(measured.width - originalWidth) < .01f,
-                              "source_keyboard_zoom_resizes_measured_text");
-                    }
-                    press(control, VK_ADD);
-                    check(std::abs(zoom - 1.1f) < .001f, "source_keypad_plus_zooms_once");
-                    press(control, VK_SUBTRACT);
-                    check(zoom == 1.f, "source_keypad_minus_zooms_once");
-                    press(control, VK_ADD, true);
-                    check(std::abs(zoom - 1.1f) < .001f, "source_ctrl_plus_zooms_once");
-                    press(control, VK_SUBTRACT, true);
-                    check(zoom == 1.f, "source_ctrl_minus_zooms_once");
-                    zoomBy(1.2f);
-                    press(control, '0', true);
-                    check(zoom == 1.f, "source_ctrl_zero_resets_zoom");
-                }
-                zoomBy(2.9f);
-                for (int i = 0; i < 3; ++i)
-                    press(hwnd, VK_ADD);
-                check(zoom == 3.f, "source_repeated_plus_respects_upper_limit");
-                zoomBy(.6f);
-                for (int i = 0; i < 3; ++i)
-                    press(hwnd, VK_SUBTRACT);
-                check(zoom == .5f, "source_repeated_minus_respects_lower_limit");
-                zoomBy(1);
-                for (int i = 0; i < 3; ++i)
-                    press(hwnd, VK_ADD);
-                check(std::abs(zoom - 1.3f) < .001f, "source_repeated_plus_applies_one_step_per_character");
-                showSearch();
-                SetWindowTextW(search, L"");
-                press(search, VK_ADD);
-                press(search, VK_SUBTRACT);
-                wchar_t sourceSearchSymbols[8]{};
-                GetWindowTextW(search, sourceSearchSymbols, 8);
-                check(std::wstring(sourceSearchSymbols) == L"+-" && std::abs(zoom - 1.3f) < .001f,
-                      "source_find_accepts_zoom_symbols_without_zooming");
-                key(VK_ESCAPE);
-                toggleSource();
-                check(!source && std::abs(zoom - 1.3f) < .001f, "view_toggle_preserves_shared_zoom");
-                zoomBy(2.9f);
-                for (int i = 0; i < 3; ++i)
-                    press(hwnd, VK_ADD);
-                check(zoom == 3.f, "repeated_plus_respects_upper_zoom_limit");
-                zoomBy(.6f);
-                for (int i = 0; i < 3; ++i)
-                    press(hwnd, VK_SUBTRACT);
-                check(zoom == .5f, "repeated_minus_respects_lower_zoom_limit");
-                zoomBy(1);
-                for (int i = 0; i < 3; ++i)
-                    press(hwnd, VK_ADD);
-                check(std::abs(zoom - 1.3f) < .001f, "repeated_plus_applies_one_step_per_character");
-                showSearch();
-                SetWindowTextW(search, L"");
-                press(search, VK_ADD);
-                press(search, VK_SUBTRACT);
-                SendMessageW(search, WM_CHAR, L'=', 1);
-                wchar_t searchSymbols[8]{};
-                GetWindowTextW(search, searchSymbols, 8);
-                check(std::wstring(searchSymbols) == L"+-=" && std::abs(zoom - 1.3f) < .001f,
-                      "find_accepts_zoom_symbols_without_zooming");
-                key(VK_ESCAPE);
-            }
-            zoomBy(1.2f);
-            check(zoom > 1.19f, "zoom");
-            {
-                auto original = doc;
-                std::wstring paragraphs;
-                for (int i = 0; i < 100; ++i)
-                    paragraphs += L"A short paragraph for zoom layout measurement.\n\n";
-                doc = std::make_shared<Document>(parse(std::move(paragraphs)));
-                resetLayout(false);
-                bool stable = true;
-                for (bool sourceView : {false, true}) {
-                    source = sourceView;
-                    if (source)
-                        rawBlocks = sourceBlocks(doc->source);
-                    resetLayout(false);
-                    for (float factor : {.5f, .9f, 1.1f, 1.3f, 2.f, 3.f}) {
-                        for (bool atEnd : {false, true}) {
-                            zoomBy(factor == 3.f ? 2.9f : factor + .1f);
-                            scroll = atEnd ? heights.total() : 0;
-                            bars();
-                            zoomBy(factor);
-                            RedrawWindow(canvas, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
-                            double firstHeight = heights.total();
-                            auto firstThumb = verticalThumb();
-                            for (int i = 0; i < 20; ++i)
-                                timer();
-                            RedrawWindow(canvas, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
-                            auto settledThumb = verticalThumb();
-                            stable &= std::abs(heights.total() - firstHeight) < .001 &&
-                                      std::abs(firstThumb.top - settledThumb.top) < .001f &&
-                                      std::abs(firstThumb.bottom - settledThumb.bottom) < .001f;
-                        }
-                    }
-                }
-                check(stable, "zoom_scrollbar_is_stable_after_first_frame");
-                maxWidth = width + .001f;
-                bars();
-                check(maxWidth <= width && horizontal == 0,
-                      "subpixel_overflow_does_not_show_horizontal_scrollbar");
-                maxWidth = width + 100;
-                horizontal = 50;
-                bars();
-                check(maxWidth > width && horizontal == 50, "real_horizontal_overflow_remains_scrollable");
-                source = false;
-                rawBlocks.clear();
-                doc = std::move(original);
-                zoomBy(1.2f);
-            }
-            {
-                RECT client;
-                GetClientRect(hwnd, &client);
-                check(std::abs(height - (client.bottom / scale() - 12)) < .001f,
-                      "zoom_preserves_full_document_viewport_height");
-            }
-            {
-                wchar_t label[16]{};
-                GetWindowTextW(zoomButtons[1], label, 16);
-                check(zoomExpanded && top == 78 && IsWindowVisible(zoomButtons[0]) &&
-                          std::wstring(label) == L"120%",
-                      "zoom_overlay_shows_percentage_without_reducing_viewport");
-                RECT zoomBounds, lastActionBounds, client;
-                GetWindowRect(zoomButtons.back(), &zoomBounds);
-                GetWindowRect(buttons[fullscreen ? 6 : 5], &lastActionBounds);
-                MapWindowPoints(nullptr, hwnd, (POINT *)&zoomBounds, 2);
-                GetClientRect(hwnd, &client);
-                check(zoomBounds.bottom < (height + 3) * scale() &&
-                          zoomBounds.right < (width + 3) * scale() && zoomBounds.bottom < client.bottom,
-                      "zoom_overlay_clears_both_scrollbars");
-                MapWindowPoints(hwnd, nullptr, (POINT *)&zoomBounds, 2);
-                check(std::abs(zoomBounds.right - lastActionBounds.right) <= 1,
-                      "zoom_overlay_aligns_with_right_toolbar_edge");
-                auto lastControl = GetNextDlgTabItem(hwnd, nullptr, TRUE);
-                check(nextTabControl(lastControl, false) == zoomButtons.front() &&
-                          nextTabControl(zoomButtons.front(), false) == zoomButtons[1] &&
-                          nextTabControl(zoomButtons.front(), true) == lastControl,
-                      "floating_zoom_controls_remain_in_keyboard_tab_order");
-                command(140);
-                check(std::abs(zoom - 1.1f) < .001f, "zoom_minus_button");
-                command(142);
-                check(std::abs(zoom - 1.2f) < .001f, "zoom_plus_button");
-                wchar_t resetLabel[16]{}, resetTip[256]{};
-                GetWindowTextW(zoomButtons[1], resetLabel, 16);
-                TOOLINFOW resetTool{sizeof(resetTool)};
-                resetTool.hwnd = hwnd;
-                resetTool.uId = (UINT_PTR)zoomButtons[1];
-                resetTool.lpszText = resetTip;
-                SendMessageW(tooltip, TTM_GETTEXTW, 256, (LPARAM)&resetTool);
-                check(std::wstring(resetLabel) == L"120%" && !GetDlgItem(zoomPanel, 143) &&
-                          std::wstring(resetTip) == L"Reset zoom to 100% (Ctrl+0)",
-                      "zoom_percentage_has_reset_tooltip_without_duplicate_button");
-                command(141);
-                check(zoom == 1.f, "zoom_percentage_resets_to_actual_size");
-                zoomUntil = 0;
-                message(WM_TIMER, 12, 0);
-                zoomFadeStarted = GetTickCount64() - 200;
-                zoomFade();
-                check(!zoomExpanded && top == 78 && !IsWindowVisible(zoomButtons[0]),
-                      "zoom_group_fades_away_at_actual_size");
-                zoomBy(1.2f);
-            }
-            toggleFullscreen();
-            break;
-        case 3:
-            check(fullscreen && !(GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION), "borderless_fullscreen");
-            visibility(false);
-            check(!IsWindowVisible(buttons[0]), "fullscreen_controls_hide");
-            zoomFadeStarted = GetTickCount64() - 200;
-            zoomFade();
-            check(!IsWindowVisible(zoomButtons[0]), "zoom_group_hides_with_fullscreen_toolbar");
-            POINT pointer;
-            GetCursorPos(&pointer);
-            ScreenToClient(hwnd, &pointer);
-            message(WM_MOUSEMOVE, 0, MAKELPARAM(pointer.x, pointer.y));
-            check(!showControls && !IsWindowVisible(buttons[0]),
-                  "synthetic_mousemove_does_not_reveal_hidden_toolbar");
-            visibility(true);
-            check(IsWindowVisible(buttons[0]) != FALSE, "fullscreen_controls_reveal");
-            {
-                bool fileLaunch = launchedWithFile;
-                launchedWithFile = false;
-                key(VK_ESCAPE);
-                check(!fullscreen, "escape_restores_window_without_command_line_document");
-                launchedWithFile = fileLaunch;
-            }
-            zoomBy(1);
-            showSearch();
-            {
-                unsigned forwarded = 0;
-                RemoveWindowSubclass(search, childProc, 1);
-                SetWindowSubclass(search, searchCharProbe, 2, (DWORD_PTR)&forwarded);
-                SetWindowSubclass(search, childProc, 1, (DWORD_PTR)this);
-                auto before = findGeneration;
-                SendMessageW(search, WM_CHAR, L'\r', 0);
-                SendMessageW(search, WM_CHAR, L'\n', 0);
-                check(forwarded == 0 && before == findGeneration,
-                      "search_enter_characters_never_reach_beeping_native_edit_or_navigate_twice");
-                SendMessageW(search, WM_CHAR, L'Z', 0);
-                check(forwarded == 1, "search_printable_characters_still_reach_native_edit");
-                RemoveWindowSubclass(search, searchCharProbe, 2);
-            }
-            {
-                RECT input, control;
-                GetWindowRect(search, &input);
-                GetWindowRect(buttons[0], &control);
-                check(std::abs(input.top + input.bottom - control.top - control.bottom) <= 2,
-                      "search_text_box_vertically_centered");
-                wchar_t hint[128]{};
-                SendMessageW(search, EM_GETCUEBANNER, (WPARAM)hint, 128);
-                check(std::wstring(hint) == L"Find in document", "search_hint_available_on_focus");
-            }
-            SetWindowTextW(search, L"Voltura");
-            find(false);
-            break;
-        case 4:
-            if (!searchMatch || !countReady) {
-                --verifyStage;
-                return;
-            }
-            check(caret > anchor && doc->text.substr(anchor, caret - anchor) == L"Voltura", "async_search");
-            {
-                std::atomic_bool cancel = false;
-                auto expected = countMatches(doc->text, L"Voltura", 0, cancel).total;
-                check(searchTotal == expected && searchStatus == L"1/" + std::to_wstring(expected),
-                      "background_count_shows_current_match_and_total");
-                check(!showSearchHint(),
-                      "search_shortcut_hint_only_for_multiple_hits_with_room");
-                verificationCountGeneration = countGeneration;
-                find(true);
-            }
-            break;
-        case 5:
-            if (!searchMatch || searchIndex != 1) {
-                --verifyStage;
-                return;
-            }
-            check(countReady && countGeneration == verificationCountGeneration &&
-                      searchStatus ==
-                          std::to_wstring(searchTotal > 1 ? 2 : 1) + L"/" + std::to_wstring(searchTotal),
-                  "next_match_updates_ordinal_without_recounting");
-            find(true, true);
-            break;
-        case 6:
-            if (searchIndex != 0) {
-                --verifyStage;
-                return;
-            }
-            check(countGeneration == verificationCountGeneration &&
-                      searchStatus == L"1/" + std::to_wstring(searchTotal),
-                  "previous_match_updates_ordinal_without_recounting");
-            {
-                auto savedAnchor = anchor, savedCaret = caret;
-                auto savedScroll = scroll;
-                countResult(std::make_unique<CountResult>(
-                    CountResult{countGeneration - 1, generation, source, {999, 0}, false}));
-                check(searchTotal != 999 && anchor == savedAnchor && caret == savedCaret &&
-                          scroll == savedScroll,
-                      "stale_count_cannot_change_current_search_or_position");
-            }
-            {
-                auto staleGeneration = findGeneration;
-                auto staleCountGeneration = countGeneration;
-                SetWindowTextW(search, L"");
-                find(false);
-                searchResult(
-                    std::make_unique<SearchResult>(SearchResult{staleGeneration, generation, source, 0, 7}));
-                countResult(std::make_unique<CountResult>(
-                    CountResult{staleCountGeneration, generation, source, {12, 0}, false}));
-                check(!searchMatch && anchor == 0 && caret == 0 && searchStatus.empty(),
-                      "cleared_search_rejects_pending_result");
-                auto dismissedGeneration = findGeneration;
-                key(VK_ESCAPE);
-                searchResult(std::make_unique<SearchResult>(
-                    SearchResult{dismissedGeneration, generation, source, -1, 7}));
-                check(!searching && notice != L"No matches" && findGeneration != dismissedGeneration,
-                      "dismissed_search_rejects_pending_result");
-            }
-            {
-                countCancel = std::make_shared<std::atomic_bool>(false);
-                countStarted = countReady = true;
-                searchTotal = 12;
-                searchMatch = true;
-                searchIndex = 2;
-                refreshSearchStatus();
-                check(searchStatus == L"3/12", "search_status_formats_current_and_total");
-                searchIndex = 12;
-                refreshSearchStatus();
-                check(searchStatus == L"1/12", "search_status_wraps_forward");
-                searchIndex = -1;
-                refreshSearchStatus();
-                check(searchStatus == L"12/12", "search_status_wraps_backwards");
-                auto savedWidth = width;
-                width = 460;
-                check(!showSearchHint(), "shortcut_hint_yields_space_in_narrow_window");
-                width = savedWidth;
-                searchTotal = 1;
-                check(!showSearchHint(), "shortcut_hint_hidden_for_single_match");
-                cancelSearch();
-                searchResult(
-                    std::make_unique<SearchResult>(SearchResult{findGeneration, generation, source, -1, 7}));
-                check(searchStatus == L"0/0" && !searchMatch && !showSearchHint(),
-                      "no_results_show_zero_count_without_shortcut_hint");
-                cancelSearch();
-            }
-            {
-                auto original = doc;
-                auto savedRaw = std::move(rawBlocks);
-                auto savedZoom = zoom;
-                doc = std::make_shared<Document>(parse(L"```\n" + std::wstring(40, L'\n') + L"target\n" +
-                                                       std::wstring(100, L'\n') + L"```\n"));
-                for (bool raw : {false, true}) {
-                    source = raw;
-                    if (raw)
-                        rawBlocks = sourceBlocks(doc->source);
-                    for (float factor : {.5f, 1.f, 3.f}) {
-                        zoom = factor;
-                        resetLayout(false);
-                        uint32_t position = (uint32_t)text().find(L"target");
-                        auto index = blockAtPosition(blocks(), position);
-                        auto &l = layout(index);
-                        auto &part = l.parts.front();
-                        FLOAT x, y;
-                        DWRITE_HIT_TEST_METRICS metrics{};
-                        part.layout->HitTestTextPosition(position - part.start, FALSE, &x, &y, &metrics);
-                        jump(position, true);
-                        double gap = heights.before(index) + part.y + y - scroll;
-                        check(std::abs(gap - 2 * metrics.height) < .01,
-                              "search_match_keeps_two_rows_of_context_at_each_zoom");
-                        jump(part.start, true);
-                        check(scroll == 0, "first_line_match_clamps_context_to_document_start");
-                    }
-                }
-                doc = original;
-                source = false;
-                rawBlocks = std::move(savedRaw);
-                zoom = savedZoom;
-                resetLayout(false);
-            }
-            searchMatch = false;
-            anchor = caret = 0;
-            paintTimes.clear();
-            SetTimer(hwnd, 10, 16, nullptr);
-            break;
-        default:
-            if (!scrollFrames)
-                for (auto count : buttonPaints)
-                    toolbarBeforeScroll += count;
-            if (scrollFrames++ < 90) {
-                scrollTo(scrollFrames % 45 / 44. * std::max(0., heights.total() - (height - top - bottom)));
-                return;
-            }
-            if (!verificationReload) {
-                uint64_t total = 0;
-                for (auto count : buttonPaints)
-                    total += count;
-                check(total == toolbarBeforeScroll, "toolbar_not_repainted_by_scrolling");
-                toolbarBeforeReload = total;
-                spinnerBeforeReload = spinnerPaints;
-                verificationReload = true;
-                open(doc->path);
-                return;
-            }
-            if (loading)
-                return;
-            {
-                uint64_t total = 0;
-                for (auto count : buttonPaints)
-                    total += count;
-                check(total == toolbarBeforeReload, "toolbar_not_repainted_by_loading");
-                if (doc->source.size() > 1024 * 1024)
-                    check(spinnerPaints > spinnerBeforeReload + 1, "spinner_animates_in_isolated_region");
-            }
-            check(std::isfinite(scroll) && scroll >= 0 &&
-                      scroll <= std::max(0., heights.total() - (height - top - bottom)),
-                  "scroll_bounds");
-            auto thumb = verticalThumb();
-            check(std::isfinite(thumb.top) && thumb.bottom >= thumb.top, "themed_thumb_geometry");
-            check(heights.total() <= height - top - bottom ||
-                      (scrollbarAt(width + 6, top + 10) == 1 &&
-                       documentCursor(width + 6, top + 10) == LoadCursorW(nullptr, IDC_ARROW)),
-                  "vertical_scrollbar_uses_arrow_cursor");
-            {
-                anchor = 0;
-                caret = (uint32_t)text().size();
-                beginEdit(true);
-                finishEdit();
-                check(anchor == 0 && caret == 0 && doc && doc->text.empty(),
-                      "new_draft_finish_resets_reader_selection");
-                key(VK_LEFT);
-                check(caret == 0, "shorter_document_navigation_stays_in_bounds");
-            }
-            {
-                auto samples = paintTimes;
-                std::sort(samples.begin(), samples.end());
-                double mean = 0;
-                for (auto v : samples)
-                    mean += v;
-                mean /= std::max<size_t>(1, samples.size());
-                double p95 = samples.empty() ? 0 : samples[(samples.size() - 1) * 95 / 100];
-                std::ofstream out(std::filesystem::path(verifyFile), std::ios::app);
-                out << "{\"passed\":" << (checksPassed ? "true" : "false")
-                    << ",\"scroll_paint_samples\":" << samples.size() << ",\"paint_mean_ms\":" << mean
-                    << ",\"paint_p95_ms\":" << p95 << "}\n";
-            }
-            KillTimer(hwnd, 10);
-            if (verifyCloseFullscreen) {
-                toggleFullscreen();
-                check(fullscreen && IsWindowVisible(buttons[6]), "fullscreen_close_icon_visible");
-                command(107);
-                check(!IsWindow(hwnd), "fullscreen_x_closes_process_without_restoring_window");
-            } else {
-                key(VK_ESCAPE);
-                check(!IsWindow(hwnd), "escape_closes_normal_window");
-            }
-            break;
-        }
-    }
+    void verifyUi();
 #endif
     void close() {
+        if (reflow)
+            reflow->cancel = true;
         KillTimer(hwnd, 18);
         updates.close(prefs.automaticUpdates && !sessionEnding VMD_TEST_ONLY(&&!selfTest));
         stopScrolling();
@@ -6026,19 +5022,9 @@ In the **three-dot menu**:
         KillTimer(hwnd, 17);
         associationResult.reset();
         finishRenderer();
-        for (auto &w : workers)
-            w.cancel->store(true);
-        for (auto &w : workers)
-            if (w.thread.joinable())
-                w.thread.join();
-        workers.clear();
-        MSG message;
-        while (PeekMessageW(&message, hwnd, Loaded, Loaded, PM_REMOVE))
-            delete (LoadedDocument *)message.lParam;
-        while (PeekMessageW(&message, hwnd, WM_APP + 3, WM_APP + 3, PM_REMOVE))
-            delete (SearchResult *)message.lParam;
-        while (PeekMessageW(&message, hwnd, WM_APP + 5, WM_APP + 5, PM_REMOVE))
-            delete (CountResult *)message.lParam;
+        loadingJob.cancel();
+        findJob.cancel();
+        countJob.cancel();
         images.reset();
 #ifdef VMD_TESTING
         if (!selfTest)
@@ -6075,8 +5061,9 @@ In the **three-dot menu**:
                     return 0;
                 }
                 associationPhase = AssociationPhase::Delay;
-                SetTimer(hwnd, 16, 3000, nullptr);
                 VMD_TEST_ONLY(associationTrace("delay_started");)
+                associationDue = std::chrono::steady_clock::now() + associationDelay;
+                SetTimer(hwnd, 16, (UINT)associationDelay.count(), nullptr);
             }
             return 0;
         case WM_PAINT:
@@ -6121,8 +5108,11 @@ In the **three-dot menu**:
         case WM_GETMINMAXINFO:
             ((MINMAXINFO *)lp)->ptMinTrackSize = {(LONG)(460 * scale()), (LONG)(280 * scale())};
             return 0;
+        case WM_SYSCOLORCHANGE:
+            theme();
+            return 0;
         case WM_SETTINGCHANGE:
-            if (prefs.theme < 0)
+            if (prefs.theme < 0 || wp == SPI_SETHIGHCONTRAST || contrastMode)
                 theme();
             return 0;
         case WM_DRAWITEM:
@@ -6139,8 +5129,10 @@ In the **three-dot menu**:
             break;
         case WM_CTLCOLOREDIT: {
             auto dc = (HDC)wp;
-            SetTextColor(dc, dark ? RGB(229, 233, 240) : RGB(32, 41, 56));
-            SetBkColor(dc, dark ? RGB(28, 34, 45) : RGB(255, 255, 255));
+            SetTextColor(dc, nativeColors(dark).text);
+            SetBkColor(dc, nativeColors(dark).panel);
+            if (contrastMode)
+                return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
             static HBRUSH darkBrush = CreateSolidBrush(RGB(28, 34, 45)),
                           lightBrush = CreateSolidBrush(RGB(255, 255, 255));
             return (LRESULT)(dark ? darkBrush : lightBrush);
@@ -6170,19 +5162,24 @@ In the **three-dot menu**:
             if (IsWindowVisible(changePanel) && editor && editor->path() != watchedPath)
                 presentFileChange();
             if (searching && editorSearch()) {
-                cancelSearch(); searchMatch = false;
+                cancelSearch();
+                searchMatch = false;
                 updateFindControls();
-                if (GetWindowTextLengthW(search)) SetTimer(hwnd, 22, 180, nullptr);
+                if (GetWindowTextLengthW(search))
+                    SetTimer(hwnd, 22, 180, nullptr);
             }
             if (searching)
                 invalidateHeader();
-            else if (showControls && chromeWidth > 600) {
-                // Only the document title/modified marker changes while typing.
-                RECT label{(LONG)(28 * scale()), (LONG)(26 * scale()),
-                           (LONG)((chromeWidth - 320) * scale()), (LONG)(54 * scale())};
+            return 0;
+        case WM_SETTEXT:
+            // Undo can clear the modified marker after the delayed capture.
+            // Repaint the label on a real caption change, not every keystroke.
+            if (editor && !informationView && !searching && showControls && chromeWidth > 600) {
+                RECT label{(LONG)(28 * scale()), (LONG)(26 * scale()), (LONG)((chromeWidth - 320) * scale()),
+                           (LONG)(54 * scale())};
                 InvalidateRect(hwnd, &label, FALSE);
             }
-            return 0;
+            break;
         case EditorScroll:
             if (editor && editor->isLive() && !informationView) {
                 stopScrolling();
@@ -6195,13 +5192,18 @@ In the **three-dot menu**:
 #ifdef VMD_TESTING
         case WM_APP + 46:
             switch (wp) {
-            case 0: return splitFrameMoves;
-            case 1: return splitFramePaints;
-            case 2: return source;
-            case 3: return viewportUpdates;
+            case 0:
+                return splitFrameMoves;
+            case 1:
+                return splitFramePaints;
+            case 2:
+                return source;
+            case 3:
+                return viewportUpdates;
             case 4: {
                 uint64_t paints = 0;
-                for (auto count : buttonPaints) paints += count;
+                for (auto count : buttonPaints)
+                    paints += count;
                 return (LRESULT)paints;
             }
             }
@@ -6222,48 +5224,65 @@ In the **three-dot menu**:
             return searchPaints;
         case WM_APP + 44:
             switch (wp) {
-            case 0: return countReady ? (LRESULT)searchTotal : -1;
-            case 1: return searchMatch ? anchor + 1 : 0;
-            case 2: return matchIndex ? (LRESULT)matchIndex->offsets.size() : 0;
-            case 3: return (LRESULT)findMarkers.size();
-            case 4: return searching;
-            case 5: return (int)findOptions.matchCase | ((int)findOptions.wholeWord << 1);
-            case 6: return source;
-            case 7: return (LRESULT)std::llround(scroll) + 1;
-            case 9: return searchDisplayStatus == L"0/0 · No matches";
+            case 0:
+                return countReady ? (LRESULT)searchTotal : -1;
+            case 1:
+                return searchMatch ? anchor + 1 : 0;
+            case 2:
+                return matchIndex ? (LRESULT)matchIndex->count.total : 0;
+            case 3:
+                return (LRESULT)findMarkers.size();
+            case 4:
+                return searching;
+            case 5:
+                return (int)findOptions.matchCase | ((int)findOptions.wholeWord << 1);
+            case 6:
+                return source;
+            case 7:
+                return (LRESULT)std::llround(scroll) + 1;
+            case 9:
+                return searchDisplayStatus == L"0/0 · No matches";
             case 8: {
-                if (!searchMatch || !doc || blocks().empty()) return 0;
+                if (!searchMatch || !doc || blocks().empty())
+                    return 0;
                 auto i = blockAtPosition(blocks(), anchor);
                 auto found = cache.find(i);
-                if (found == cache.end()) return 0;
+                if (found == cache.end())
+                    return 0;
                 for (auto &p : found->second.parts) {
-                    if (!p.layout || anchor < p.start || anchor >= p.start + p.length) continue;
+                    if (!p.layout || anchor < p.start || anchor >= p.start + p.length)
+                        continue;
                     FLOAT x, y;
                     DWRITE_HIT_TEST_METRICS m{};
                     p.layout->HitTestTextPosition(anchor - p.start, FALSE, &x, &y, &m);
                     double screenY = top + heights.before(i) - scroll + p.y + y;
                     double screenX = documentLeft() + p.x + x;
-                    return screenY >= top && screenY + m.height <= height - bottom &&
-                           screenX >= 0 && screenX < width;
+                    return screenY >= top && screenY + m.height <= height - bottom && screenX >= 0 &&
+                           screenX < width;
                 }
                 return 0;
             }
-            default: return 0;
+            default:
+                return 0;
             }
 #endif
         case EditorFind:
-            showSearch(); return 0;
+            showSearch();
+            return 0;
         case EditorReplace:
             if (searching) {
                 std::wstring value(GetWindowTextLengthW(search) + 1, L'\0');
-                GetWindowTextW(search, value.data(), (int)value.size()); value.pop_back();
+                GetWindowTextW(search, value.data(), (int)value.size());
+                value.pop_back();
                 editor->setReplaceFind(value, findOptions);
                 closeSearch();
             }
             return 0;
         case EditorFindKey:
-            if (wp == VK_ESCAPE && !searching) return 0;
-            key(wp); return 1;
+            if (wp == VK_ESCAPE && !searching)
+                return 0;
+            key(wp);
+            return 1;
         case EditorResizeSplit:
             if (editor && editor->isLive() && !editor->isPreview() && !informationView) {
                 VMD_TEST_ONLY(auto previousMoves = canvasMoves; auto previousPaints = canvasPaints;)
@@ -6272,8 +5291,10 @@ In the **three-dot menu**:
                 auto bounds = editor->previewBounds((int)(headerBottom() * scale()));
                 top = bounds.top / scale();
                 positionCanvas(bounds);
-                if (doc && width != previousWidth) resetLayout();
-                else bars();
+                if (doc && width != previousWidth)
+                    resetLayout();
+                else
+                    bars();
                 // Present only after the final geometry, D2D buffer, and text
                 // layouts agree. Never copy source pixels into the moved canvas.
                 invalidate();
@@ -6285,21 +5306,29 @@ In the **three-dot menu**:
         case EditorLayout:
             if (editor) {
                 message(WM_SIZE, SIZE_RESTORED, 0);
-                if (searching) SetFocus(search);
-                else if (!editor->isPreview()) editor->focus();
+                if (searching)
+                    SetFocus(search);
+                else if (!editor->isPreview())
+                    editor->focus();
             }
             return 0;
         case EditorPreview:
             if (editor && (editor->isPreview() || editor->isLive()) && !informationView &&
                 editor->previewDocument()) {
-                if (!searching) cancelSearch();
+                if (!searching)
+                    cancelSearch();
                 ++generation;
-                images->cancelPending();
+                auto previous = std::move(doc);
                 doc = editor->previewDocument();
+                // Absolute image keys remain valid across edits. Restarting a
+                // slow fetch on each keystroke can prevent it ever finishing.
+                if (previous && previous->path != doc->path)
+                    images->cancelPending();
                 source = false;
                 VMD_TEST_ONLY(editorPreviewAwaitingPaint = true;)
                 rawBlocks.clear();
-                if (!searching) anchor = caret = 0;
+                if (!searching)
+                    anchor = caret = 0;
                 // A new revision normally changes content only. Running the
                 // resize path moves/repaints header icons and resets the layout
                 // before the final preview layout is ready.
@@ -6310,7 +5339,7 @@ In the **three-dot menu**:
                 MapWindowPoints(nullptr, hwnd, (POINT *)&current, 2);
                 if (!IsWindowVisible(canvas) || !EqualRect(&current, &bounds))
                     positions();
-                resetLayout(editor->isLive());
+                resetLayout(editor->isLive() || wp != 0, previous.get());
                 syncPreviewToSource();
                 invalidate();
                 if (!editor->isLive())
@@ -6360,13 +5389,16 @@ In the **three-dot menu**:
             finishEdit();
             return 0;
         case Loaded:
-            loaded(std::unique_ptr<LoadedDocument>((LoadedDocument *)lp));
+            if (auto result = loadingJob.take())
+                loaded(std::move(result));
             return 0;
         case WM_APP + 5:
-            countResult(std::unique_ptr<CountResult>((CountResult *)lp));
+            if (auto result = countJob.take())
+                countResult(std::move(result));
             return 0;
         case WM_APP + 3:
-            searchResult(std::unique_ptr<SearchResult>((SearchResult *)lp));
+            if (auto result = findJob.take())
+                searchResult(std::move(result));
             return 0;
         case ImagesReady: {
             for (auto i = cache.begin(); i != cache.end();) {
@@ -6382,6 +5414,10 @@ In the **three-dot menu**:
             return 0;
         }
         case WM_TIMER:
+            if (wp == 26) {
+                updateEstimates();
+                return 0;
+            }
             if (wp == 25) {
                 pollFileChange();
                 return 0;
@@ -6426,6 +5462,14 @@ In the **three-dot menu**:
             if (wp == 16) {
                 KillTimer(hwnd, 16);
                 if (associationPhase == AssociationPhase::Delay) {
+                    // A queued or coarse timer tick can arrive before the full
+                    // quiet period. Re-arm only for the time still outstanding.
+                    auto remaining = associationDue - std::chrono::steady_clock::now();
+                    if (remaining > std::chrono::steady_clock::duration::zero()) {
+                        auto ms = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+                        SetTimer(hwnd, 16, (UINT)ms.count(), nullptr);
+                        return 0;
+                    }
 #ifdef VMD_TESTING
                     if (testAssociation == L"defer" && generation == 1)
                         open(pendingPath);
@@ -6459,9 +5503,11 @@ In the **three-dot menu**:
                 KillTimer(hwnd, 3);
                 find(false);
             } else if (wp == 21) {
-                KillTimer(hwnd, 21); projectFindMarkers();
+                KillTimer(hwnd, 21);
+                projectFindMarkers();
             } else if (wp == 22) {
-                KillTimer(hwnd, 22); find(false, false, false);
+                KillTimer(hwnd, 22);
+                find(false, false, false);
             } else if (wp == 23) {
                 KillTimer(hwnd, 23);
                 if (searching && !countReady && GetWindowTextLengthW(search)) {
@@ -6551,6 +5597,15 @@ In the **three-dot menu**:
             if (zoomCharacter(wp))
                 return 0;
             break;
+        case WM_XBUTTONUP:
+            navigate(GET_XBUTTON_WPARAM(wp) == XBUTTON2);
+            return TRUE;
+        case WM_SYSKEYDOWN:
+            if ((lp & (1 << 29)) && (wp == VK_LEFT || wp == VK_RIGHT) && canNavigate()) {
+                navigate(wp == VK_RIGHT);
+                return 0;
+            }
+            break;
         case WM_KEYDOWN:
             key(wp);
             return 0;
@@ -6637,6 +5692,7 @@ In the **three-dot menu**:
             return 0;
         }
         case WM_LBUTTONDOWN: {
+            focusOnLink = false;
             float x = GET_X_LPARAM(lp) / scale() - canvasLeft, y = GET_Y_LPARAM(lp) / scale();
             SetFocus(hwnd);
             stopScrolling();
@@ -6677,24 +5733,40 @@ In the **three-dot menu**:
             }
             if (y < top || y > height - bottom)
                 return 0;
+            if (!(wp & (MK_SHIFT | MK_CONTROL))) {
+                pressedTask = taskAt(x, y);
+                if (pressedTask != UINT32_MAX) {
+                    taskGeneration = generation;
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+            if (auto code = codeButtonAt(x, y, true); code != SIZE_MAX) {
+                pressedFold = code;
+                SetCapture(hwnd);
+                return 0;
+            }
             if (auto code = codeButtonAt(x, y); code != SIZE_MAX) {
                 pressedCode = code;
                 SetCapture(hwnd);
                 return 0;
             }
             if (doc) {
-                caret = hit(x, y);
-                if ((wp & MK_CONTROL) && editor && editor->isLive() && doc == editor->previewDocument()) {
-                    auto block = blockAtPosition(doc->blocks, caret);
-                    if (block < doc->blocks.size() && doc->blocks[block].kind == Kind::Heading) {
-                        size_t heading = 0;
-                        for (size_t i = 0; i < block; ++i)
-                            if (doc->blocks[i].kind == Kind::Heading)
-                                ++heading;
-                        editor->sourceAtHeading(heading);
-                        return 0;
+                if ((wp & MK_CONTROL) && editor && doc == editor->previewDocument() &&
+                    (editor->isLive() || editor->isPreview()) && !doc->sourceStarts.empty()) {
+                    auto block = heights.find(scroll + y - top);
+                    if (block < doc->sourceStarts.size() && block < blocks().size()) {
+                        auto &b = blocks()[block];
+                        size_t lines = 0;
+                        if (b.kind == Kind::Code && !codeView.collapsed(b)) {
+                            auto position = std::clamp(hit(x, y), b.start, b.start + b.length);
+                            lines = std::count(text().begin() + b.start, text().begin() + position, L'\n');
+                        }
+                        editor->sourceAt(doc->sourceStarts[block], lines);
                     }
+                    return 0;
                 }
+                caret = hit(x, y);
                 if (!(wp & MK_SHIFT))
                     anchor = caret;
                 searchMatch = false;
@@ -6715,10 +5787,11 @@ In the **three-dot menu**:
             float x = GET_X_LPARAM(lp) / scale() - canvasLeft, y = GET_Y_LPARAM(lp) / scale();
             TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, canvas, 0};
             TrackMouseEvent(&tracking);
+            auto previousFold = codeButtonAt(codePointerX, codePointerY, true);
             auto previousCode = codeButtonAt(codePointerX, codePointerY);
             codePointerX = x;
             codePointerY = y;
-            if (previousCode != codeButtonAt(x, y))
+            if (previousCode != codeButtonAt(x, y) || previousFold != codeButtonAt(x, y, true))
                 invalidate();
             hoverLink(codeButtonAt(x, y) == SIZE_MAX ? linkAt(x, y) : L"");
             // Captured mouse movement does not reliably generate WM_SETCURSOR.
@@ -6754,6 +5827,22 @@ In the **three-dot menu**:
                 documentContextMenu({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
             return 0;
         case WM_LBUTTONUP:
+            if (pressedFold != SIZE_MAX) {
+                auto i = std::exchange(pressedFold, SIZE_MAX);
+                ReleaseCapture();
+                if (codeButtonAt(GET_X_LPARAM(lp) / scale() - canvasLeft, GET_Y_LPARAM(lp) / scale(), true) ==
+                    i)
+                    changeCodeDisplay(3, i);
+                return 0;
+            }
+            if (pressedTask != UINT32_MAX) {
+                auto at = std::exchange(pressedTask, UINT32_MAX);
+                ReleaseCapture();
+                if (generation == taskGeneration &&
+                    taskAt(GET_X_LPARAM(lp) / scale() - canvasLeft, GET_Y_LPARAM(lp) / scale()) == at)
+                    editor->toggleTask(at);
+                return 0;
+            }
             if (pressedCode != SIZE_MAX) {
                 auto code = pressedCode;
                 pressedCode = SIZE_MAX;
@@ -6795,6 +5884,8 @@ In the **three-dot menu**:
             }
             return 0;
         case WM_CAPTURECHANGED:
+            pressedFold = SIZE_MAX;
+            pressedTask = UINT32_MAX;
             pressedCode = SIZE_MAX;
             dragging = false;
             scrollDrag = 0;
@@ -6850,6 +5941,10 @@ In the **three-dot menu**:
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 };
+#include "reader-viewport.inl"
+#ifdef VMD_TESTING
+#include "../tests/reader-window.inl"
+#endif
 LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     App *app = (App *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (msg == WM_NCCREATE) {
@@ -7026,8 +6121,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             continue;
         }
         if (message.message == WM_KEYDOWN && message.wParam == VK_TAB && app.searching &&
-            (GetFocus() == app.search ||
-             std::find(app.findButtons.begin(), app.findButtons.end(), GetFocus()) != app.findButtons.end())) {
+            (GetFocus() == app.search || std::find(app.findButtons.begin(), app.findButtons.end(),
+                                                   GetFocus()) != app.findButtons.end())) {
             SetFocus(app.nextTabControl(GetFocus(), GetKeyState(VK_SHIFT) < 0));
             continue;
         }

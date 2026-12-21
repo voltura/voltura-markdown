@@ -159,9 +159,14 @@ for mode in ("mismatch", "copy-failure", "unknown", "slow", "defer", "empty", "p
             ready = next(row for row in rows() if "first_content_ms" in row)
             assert ready["first_content_ms"] <= delayed["elapsed_ms"]
             assert not any(row.get("association") == "probe_started" for row in rows())
+        if mode in ("mismatch", "empty"):
+            # A queued or coarsely timed WM_TIMER must not consume the delay.
+            u.SendMessageW(hwnd, 0x0113, 16, 0)
+            assert not event("probe_started"), "early timer started a shell probe"
         probe = wait_for(lambda: event("probe_started"), process)
         delay_rows = [row for row in rows() if row.get("association") == "delay_started"]
-        assert probe["elapsed_ms"] - delay_rows[-1]["elapsed_ms"] >= 2990
+        elapsed = probe["elapsed_ms"] - delay_rows[-1]["elapsed_ms"]
+        assert elapsed >= 2999, f"{mode} shell probe started early after {elapsed:.3f} ms"
         if mode == "defer":
             assert event("deferred") and len(delay_rows) == 2
             assert probe["generation"] == 2

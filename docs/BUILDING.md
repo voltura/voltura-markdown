@@ -12,10 +12,18 @@ The build script compiles the x64 Release build, runs CTest, and copies the stan
 
 ```powershell
 python scripts/benchmark.py
-.\build\Release\vmd-test.exe "$PWD\tests\showcase.md" --verify-ui "$PWD\build\ui-checks.jsonl" --exit-after 20000
+.\scripts\test-display.ps1
 ```
 
 Benchmarks write generated documents and JSON measurements under `build/bench`. UI verification uses a temporary in-process preference state and leaves saved preferences unchanged. See [Performance](../PERFORMANCE.md) for measurements and coverage.
+
+For a before/after comparison, supply a separate build directory containing the previous version's optimized test executables. Use the same compiler, build settings and machine for both builds. The candidate defaults to `build/Release`. The script excludes one warm-up pair per scenario, alternates launch order and saves every measured pair with its medians. Run without other benchmarks competing for CPU or GPU time.
+
+```powershell
+python scripts/compare-performance.py --baseline build/previous/Release --runs 8 --scenarios open search --output open-search.json
+python scripts/compare-performance.py --baseline build/previous/Release --runs 20 --scenarios editor --output typing.json
+python scripts/compare-performance.py --baseline build/previous/Release --runs 4 --scenarios scroll animated --output scrolling.json
+```
 
 ## Toolchain details
 
@@ -81,6 +89,8 @@ The association test covers delayed detection, loading deferral, keyboard access
 ```powershell
 python scripts/test-startup.py
 python scripts/test-editing.py --capture
+# To isolate the file replacement, retry and discard checks
+python scripts/test-editing.py --reload-only
 python scripts/test-editor-export.py
 python scripts/test-association.py
 python scripts/test-search.py --document PERFORMANCE.md --query ms --capture

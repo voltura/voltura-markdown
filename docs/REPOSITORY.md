@@ -5,10 +5,10 @@
 | Folder | Contents |
 | --- | --- |
 | [.github/](../.github/) | Issue and pull-request templates |
-| [assets/](../assets/) | Embedded Windows resources and current icon artwork |
+| [assets/](../assets/) | Windows resources, icon artwork and [sample documents](../assets/promo/) for the site |
 | [docs/](./) | Focused help and maintainer documentation |
 | [scripts/](../scripts/) | Build, installer, format, verification, benchmark, artwork tools |
-| [site/](../site/) | End-user product page and styles; see [local Pages workflow](PAGES.md) |
+| [site/](../site/) | Product page, themes, native screenshots and sharing cards. See [local Pages workflow](PAGES.md) |
 | [src/](../src/) | Native application modules; see [code ownership/dataflow](ARCHITECTURE.md) |
 | [tests/](../tests/) | Native/integration tests and pinned Markdown fixtures |
 | [third_party/](../third_party/) | Vendored parser/SVG sources and upstream notices |

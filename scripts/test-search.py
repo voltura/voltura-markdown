@@ -19,20 +19,38 @@ options.add_argument("--document", type=pathlib.Path, default=root / "tests/show
 options.add_argument("--query", default="Voltura")
 options.add_argument("--capture", action="store_true")
 options.add_argument("--editor", action="store_true")
-options.add_argument("--navigation", action="store_true", help="Verify three widely separated matches are scrolled into view")
-options.add_argument("--check-visibility", action="store_true", help="Check viewport visibility through all results (up to 100)")
+options.add_argument(
+    "--navigation", action="store_true", help="Verify three widely separated matches are scrolled into view"
+)
+options.add_argument(
+    "--check-visibility",
+    action="store_true",
+    help="Check viewport visibility through all results (up to 100)",
+)
 options.add_argument("--executable", type=pathlib.Path, default=root / "build/Release/vmd-test.exe")
-options.add_argument("--measure-only", action="store_true", help="Report first-hit, indexing and navigation timings without the behavior suite")
-options.add_argument("--stress-count", action="store_true", help="Use 100,000 matches to exercise long counters")
+options.add_argument(
+    "--measure-only",
+    action="store_true",
+    help="Report first-hit, indexing and navigation timings without the behavior suite",
+)
+options.add_argument(
+    "--stress-count", action="store_true", help="Use 100,000 matches to exercise long counters"
+)
 args = options.parse_args()
 folder = root / "build" / ("search-test-" + uuid.uuid4().hex)
 folder.mkdir()
 if args.navigation:
     args.query = "navigation-needle"
     args.document = folder / "navigation.md"
-    args.document.write_text(("\n\n".join(f"## navigation-needle {n}\n\n" +
-                                        ("A paragraph separating the results.\n\n" * 80)
-                                        for n in range(3))), encoding="utf-8")
+    args.document.write_text(
+        (
+            "\n\n".join(
+                f"## navigation-needle {n}\n\n" + ("A paragraph separating the results.\n\n" * 80)
+                for n in range(3)
+            )
+        ),
+        encoding="utf-8",
+    )
 if args.stress_count:
     args.document = folder / "repeated.md"
     args.document.write_text((args.query + " ") * 100000, encoding="utf-8")
@@ -57,9 +75,11 @@ u.IsWindowEnabled.argtypes = [w.HWND]
 
 
 class GuiThreadInfo(c.Structure):
-    _fields_ = [("cbSize", w.DWORD), ("flags", w.DWORD)] + [
-        (name, w.HWND) for name in ("active", "focus", "capture", "menu", "move", "caret")
-    ] + [("caretRect", w.RECT)]
+    _fields_ = (
+        [("cbSize", w.DWORD), ("flags", w.DWORD)]
+        + [(name, w.HWND) for name in ("active", "focus", "capture", "menu", "move", "caret")]
+        + [("caretRect", w.RECT)]
+    )
 
 
 u.GetGUIThreadInfo.argtypes = [w.DWORD, c.POINTER(GuiThreadInfo)]
@@ -164,7 +184,9 @@ try:
         print(f"Results: {folder}")
         raise SystemExit(0)
     time.sleep(0.1)
-    assert u.SendMessageW(hwnd, 0x8000 + 42, 0, 0) == before_paints, "Counter updates must not repaint the input"
+    assert (
+        u.SendMessageW(hwnd, 0x8000 + 42, 0, 0) == before_paints
+    ), "Counter updates must not repaint the input"
     original_bounds = edit_bounds()
     u.SendMessageW(edit, 0x00B1, len(args.query), len(args.query))  # EM_SETSEL
     u.SendMessageW(edit, 0x0102, ord("x"), 0)
@@ -176,15 +198,19 @@ try:
     # Post real key messages so the application's Tab dispatch is exercised.
     for control_id in ([205, 202, 203, 204, 200] if args.editor else [202, 203, 204, 200]):
         u.PostMessageW(hwnd, 0x0100, 9, 0)
+
         def focus_is_expected():
             info = GuiThreadInfo()
             info.cbSize = c.sizeof(info)
             u.GetGUIThreadInfo(u.GetWindowThreadProcessId(hwnd, None), c.byref(info))
             return info.focus == u.GetDlgItem(hwnd, control_id)
+
         wait_for(focus_is_expected)
+
     def clear_query():
         u.SendMessageW(edit, 0x00B1, 0, -1)  # Ctrl+A equivalent
         u.SendMessageW(edit, 0x0102, 8, 0)  # Backspace
+
     if args.capture:
         # Exercise the reported windowed right edge as well as the fullscreen layout.
         for mode in ("fullscreen", "window", "light", "narrow"):
@@ -227,15 +253,19 @@ try:
     clear_query()
     counts_before = len([r for r in records() if "search_total" in r])
     time.sleep(0.3)
-    assert len([r for r in records() if "search_total" in r]) == counts_before, "Clearing cancels pending search"
+    assert (
+        len([r for r in records() if "search_total" in r]) == counts_before
+    ), "Clearing cancels pending search"
     u.SendMessageW(edit, 0x0102, ord("a"), 0)
     u.SendMessageW(edit, 0x0100, 0x1B, 0)  # Escape
     assert not u.IsWindowVisible(edit), "Closing Find hides input"
     u.SendMessageW(hwnd, 0x0111, 101, 0)
     assert u.SendMessageW(edit, 0x000E, 0, 0) > 0, "Reopening preserves the query"
     clear_query()
+
     def probe(which=0):
         return u.SendMessageW(hwnd, 0x802C, which, 0)
+
     query_value = c.create_unicode_buffer(args.query)
     u.SendMessageW(edit, 0x000C, 0, c.cast(query_value, c.c_void_p).value)
     wait_for(lambda: probe() > 0)
@@ -278,8 +308,17 @@ try:
             assert probe(6) == expected_source, "Search completion must preserve the selected reader mode"
             assert_search_focus()
             if args.capture and expected_source:
-                subprocess.run(["python", str(root / "scripts/capture-window.py"), str(process.pid),
-                                str(folder / "search-source.png"), "VolturaMarkdownWindow", str(metrics)], check=True)
+                subprocess.run(
+                    [
+                        "python",
+                        str(root / "scripts/capture-window.py"),
+                        str(process.pid),
+                        str(folder / "search-source.png"),
+                        "VolturaMarkdownWindow",
+                        str(metrics),
+                    ],
+                    check=True,
+                )
         for zoom_command in (142, 140):
             u.SendMessageW(hwnd, 0x0111, zoom_command, 0)
             assert probe(2) == probe(), "Zoom preserves the result index"
@@ -299,25 +338,38 @@ try:
     assert not u.IsWindowEnabled(u.GetDlgItem(hwnd, 202))
     assert not u.IsWindowEnabled(u.GetDlgItem(hwnd, 203))
     if args.capture:
-        subprocess.run(["python", str(root / "scripts/capture-window.py"), str(process.pid),
-                        str(folder / "search-no-matches.png"), "VolturaMarkdownWindow", str(metrics)], check=True)
+        subprocess.run(
+            [
+                "python",
+                str(root / "scripts/capture-window.py"),
+                str(process.pid),
+                str(folder / "search-no-matches.png"),
+                "VolturaMarkdownWindow",
+                str(metrics),
+            ],
+            check=True,
+        )
     u.SendMessageW(u.GetDlgItem(hwnd, 204), 0x00F5, 0, 0)
     assert not probe(4) and not probe(2) and not probe(3), "Closing removes all Find state"
     if args.editor:
         children = []
+
         @callback_type
         def child(window, unused):
             name = c.create_unicode_buffer(128)
             u.GetClassNameW(window, name, len(name))
             children.append((window, name.value))
             return True
+
         u.EnumChildWindows.argtypes = [w.HWND, callback_type, w.LPARAM]
         u.EnumChildWindows(hwnd, child, 0)
         source_edit = next(window for window, name in children if name == "RICHEDIT50W")
         panel = next(window for window, name in children if name == "VolturaMarkdownEditor")
+
         def set_value(window, value):
             value = c.create_unicode_buffer(value)
             u.SendMessageW(window, 0x000C, 0, c.cast(value, c.c_void_p).value)
+
         set_value(source_edit, "Alpha alpha alphabet\nångström ÅNGSTRÖM\n")
         u.SendMessageW(hwnd, 0x0111, 101, 0)
         set_value(edit, "alpha")
@@ -359,8 +411,12 @@ try:
         assert_search_focus()
         u.SendMessageW(panel, 0x0111, 51, 0)  # Replace
         assert not probe(4), "Replace dismisses the bar"
-        print("PASS: editor options, revision cancellation, caret preservation, Unicode, modes, and Replace handoff")
-    print(json.dumps({"first_match": first, "count": total, "next_match": paints[-1], "typing_clear": "passed"}))
+        print(
+            "PASS: editor options, revision cancellation, caret preservation, Unicode, modes, and Replace handoff"
+        )
+    print(
+        json.dumps({"first_match": first, "count": total, "next_match": paints[-1], "typing_clear": "passed"})
+    )
     print(f"Results: {folder}")
 finally:
     if hwnd:

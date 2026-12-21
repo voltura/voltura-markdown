@@ -11,6 +11,7 @@ struct Preferences {
     bool placed = false;
     bool startFullscreen = true;
     bool automaticUpdates = false;
+    bool wrapCode = false, numberCode = false;
 };
 Preferences readPreferences();
 void savePreferences(const Preferences &p);
@@ -25,6 +26,15 @@ bool openDefaultSettings();
 std::filesystem::path markdownLinkPath(std::wstring_view link, const std::filesystem::path &base);
 bool openLink(const std::wstring &link, const std::wstring &base);
 std::wstring licenses();
+#ifdef VMD_TESTING
+// The Windows clipboard belongs to the window station, even for private desktops.
+// Display tests inspect the same serialized HGLOBAL before ownership transfer.
+struct ClipboardProbe {
+    bool unavailable = false;
+    std::wstring content;
+};
+inline thread_local ClipboardProbe *clipboardProbe = nullptr;
+#endif
 bool copyText(HWND owner, std::wstring_view text);
 HGLOBAL fileDrop(const std::filesystem::path &path);
 bool copyFile(HWND owner, const std::filesystem::path &path);

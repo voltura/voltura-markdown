@@ -1,7 +1,9 @@
 #include "document.h"
 #include "goal-image-regressions.h"
 #include "images.h"
+#include "native-colors.h"
 #include "shell.h"
+#include "window-job.h"
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -401,6 +403,88 @@ int wmain(int argc, wchar_t **argv) {
             }
             DestroyWindow(window);
         }
+        {
+            auto colors =
+                contrastPalette(RGB(12, 12, 20), RGB(246, 250, 255), RGB(250, 221, 100), RGB(120, 120, 120));
+            systemColors = colors;
+            contrastMode = true;
+            require(nativeColors(false).background == colors.background &&
+                        nativeColors(true).accent == colors.accent && colors.border == colors.text &&
+                        colors.background != colors.active && colors.active != colors.text,
+                    "contrast palette overrides light and dark consistently");
+            contrastMode = false;
+            require(nativeColors(false).background != nativeColors(true).background,
+                    "contrast themes do not replace the ordinary app preference");
+        }
+        {
+            constexpr UINT wake = WM_APP + 18;
+            HWND destination =
+                CreateWindowW(L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+            require(destination != nullptr, "window job fixture");
+            WindowJob<unsigned> job;
+            struct First {
+                std::atomic_bool started = false, finish = false, cancelled = false;
+            };
+            auto first = std::make_shared<First>();
+            job.start<true>(destination, wake, std::make_unique<unsigned>(),
+                            [first](unsigned *value, const std::atomic_bool *cancel) {
+                                first->started = true;
+                                auto timeout = GetTickCount64() + 3000;
+                                while (!first->finish && GetTickCount64() < timeout)
+                                    Sleep(1);
+                                first->cancelled = cancel->load();
+                                *value = 1;
+                            });
+            auto deadline = GetTickCount64() + 3000;
+            while (!first->started && GetTickCount64() < deadline)
+                Sleep(1);
+            require(first->started && !job.take(), "premature wake cannot take an incomplete result");
+            job.start(destination, wake, std::make_unique<unsigned>(),
+                      [](unsigned *value, const std::atomic_bool *) { *value = 2; });
+            MSG message{};
+            while (!PeekMessageW(&message, destination, wake, wake, PM_REMOVE) && GetTickCount64() < deadline)
+                Sleep(1);
+            auto received = job.take();
+            first->finish = true;
+            while (!first->cancelled && GetTickCount64() < deadline)
+                Sleep(1);
+            require(received && *received == 2 && first->cancelled && !job.take() && !message.lParam,
+                    "only the latest request can publish, with no pointer in the window message");
+            job.cancel();
+            DestroyWindow(destination);
+        }
+        {
+            // A stalled decoder can outlive its window. Hold on to nothing
+            // except the test state and verify that the late result is dropped.
+            struct Delayed {
+                std::atomic_int calls = 0;
+                std::atomic_bool release = false, cancelled = false;
+            };
+            auto delayed = std::make_shared<Delayed>();
+            auto images = std::make_unique<Images>(
+                nullptr, [delayed](const std::wstring &, const std::atomic_bool &stop) {
+                    ++delayed->calls;
+                    auto timeout = GetTickCount64() + 2000;
+                    while (!delayed->release && GetTickCount64() < timeout)
+                        Sleep(1);
+                    delayed->cancelled = stop.load();
+                    return Image{};
+                });
+            for (int i = 0; i < 50; ++i)
+                images->get(L"https://example.invalid/large.png", L"");
+            auto timeout = GetTickCount64() + 3000;
+            while (!delayed->calls && GetTickCount64() < timeout)
+                Sleep(1);
+            require(delayed->calls == 1, "pending image requests are shared");
+            auto begin = GetTickCount64();
+            images.reset();
+            auto elapsed = GetTickCount64() - begin;
+            delayed->release = true;
+            while (!delayed->cancelled && GetTickCount64() < timeout)
+                Sleep(1);
+            require(delayed->cancelled && elapsed < 250 && delayed->calls == 1,
+                    "closing does not block on a delayed image or publish after destruction");
+        }
         for (int workerCount : {2, 6}) {
             std::atomic_int started = 0, cancelledJobs = 0;
             Images images(nullptr, [&](const std::wstring &, const std::atomic_bool &cancel) {
@@ -464,7 +548,7 @@ int wmain(int argc, wchar_t **argv) {
             std::cout << "SKIP: filesystem does not support sparse size-limit fixture\n";
         }
         auto decodedSource = loadSource(path);
-        require(decodedSource.source == L"# Unicode\n\nHello" && decodedSource.path == path &&
+        require(decodedSource.source() == L"# Unicode\n\nHello" && decodedSource.path == path &&
                     decodedSource.blocks.empty(),
                 "bounded source reader preserves metadata");
         std::atomic_bool cancelled = true;

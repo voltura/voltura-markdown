@@ -1,5 +1,60 @@
 # Performance and verification
 
+## Voltura Markdown 1.4.0 compared with 1.3.9 (2026-12-21)
+
+The largest gains were in opening long documents and counting matches. The 100 MiB sample reached first content in approximately half the time, with 329 MiB less peak working set at that point. Small-file timings varied between runs.
+
+| Input | First content, 1.3.9 | First content, 1.4.0 | Peak working set, 1.3.9 | Peak working set, 1.4.0 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 KiB | 89.47 ms | 94.59 ms | 56.59 MiB | 56.70 MiB |
+| 1 MiB | 114.72 ms | 92.83 ms | 69.18 MiB | 65.27 MiB |
+| 10 MiB | 614.95 ms | 334.06 ms | 185.05 MiB | 151.21 MiB |
+| 100 MiB | 5,851.63 ms | 2,935.50 ms | 1,392.99 MiB | 1,064.27 MiB |
+
+Opening measurements are medians of six pairs on the same warm files. Each fixture repeats Markdown with Unicode, headings, lists, emphasis and fenced code. First content measures the app's first successful document paint. At 100 MiB, the median time from launching the process until the harness observed the record fell from 5,875 to 2,962 ms. The median of the longest loading heartbeat gaps fell from 133 to 45 ms.
+
+In the first eight pairs on the 1 KiB file the medians were 85.16 / 84.34 ms (1.3.9 / 1.4.0). In the six-pair run above the median paired difference was −3.57 ms. A separate 30-pair repeat gave 79.07 / 82.36 ms, a median paired change of +2.31 ms. Pairing the launches compares each build with its immediate neighbor. This can give a different result from subtracting the two column medians.
+
+In the final 60 pairs, both builds ran on the same five performance cores (mask `0x55400`). The 1 KiB medians were 89.03 / 86.93 ms. The candidate won 34 of 60 pairs. The median paired change was −2.28 ms with a conservative 95% sign-test interval of −10.47 to +2.42 ms. The results show no consistent small-file regression or speedup. Local samples are in `rc140-small.json` and `rc140-small-controlled.json`.
+
+### Search and editing
+
+On the 10 MiB document, both versions found 72,818 occurrences of `Voltura` and moved to the same next position. In the initial eight pairs, the first match painted in 6.85 / 7.55 ms, counting took 123.43 / 50.23 ms and the next match painted in 5.29 / 5.32 ms (1.3.9 / 1.4.0). The first match paints before the background count starts.
+
+The larger repeat used 24 pairs after the drawing change. Median first-match paint was 8.48 / 8.13 ms, count completion was 91.37 / 42.36 ms and next-match paint was 7.48 / 5.66 ms. The first-match difference reversed between runs. Counting consistently finished sooner, and the next match uses the completed index without starting another search.
+
+| Native draft length | Character handling, 1.3.9 | Character handling, 1.4.0 | Deferred capture, 1.3.9 | Deferred capture, 1.4.0 |
+| --- | ---: | ---: | ---: | ---: |
+| 1,048,576 UTF-16 units | 0.570 ms | 0.498 ms | 0.152 ms | 0.143 ms |
+| 10,485,760 UTF-16 units | 0.789 ms | 0.705 ms | 1.658 ms | 1.650 ms |
+
+These are medians of 20 pairs. The harness delivers a single `WM_CHAR` at the start of the draft, measures the synchronous change notification, then times capture separately. It limits only the benchmark process tree to five performance cores (local mask `0x55400`) to reduce scheduling variation. Single samples varied by several milliseconds. The test measures input processing and excludes the display, background validation and disk I/O.
+
+### Scrolling and package size
+
+On the showcase, the original four pairs had a higher median p95 paint cost on the candidate (6.49 vs 5.40 ms). The renderer was resetting DirectWrite drawing effects even for plain text. After limiting resets to layouts that actually use brushes, the following four new pairs per mode ran against the same 1.3.9 executable. Each run scrolls back and forth for ten seconds.
+
+| Mode | Mean paint, 1.3.9 | Mean paint, 1.4.0 | p95 paint, 1.3.9 | p95 paint, 1.4.0 |
+| --- | ---: | ---: | ---: | ---: |
+| Standard | 4.81 ms | 3.68 ms | 7.34 ms | 5.97 ms |
+| Animated | 4.39 ms | 3.85 ms | 6.44 ms | 5.79 ms |
+
+These are medians of per-run CPU measurements. Even the unchanged baseline varied between sessions. Compare the builds within each session and avoid inferring a fixed frame rate.
+
+The final unsigned standalone app grew from 2,366,464 to 2,514,432 bytes (+144.5 KiB). The unsigned Setup was 1,168,711 bytes. The app still runs as a single file with Windows components. The promotional site, font, screenshots, social cards and test tools stay out of both packages.
+
+### Method and coverage
+
+The benchmark and baseline builds used x64 MSVC 14.52.37025 Release on this PC (Core Ultra 9 185H, 63.5 GiB RAM, Windows 11 Pro build 26300, Intel Arc, 3840 × 2160 at 225%). The baseline was rebuilt from `d101cc8`. [The comparison harness](scripts/compare-performance.py) excludes one warm-up pair per scenario and alternates the order of the two executables. [Build instructions](docs/BUILDING.md) describe how to reproduce the runs. The local raw records are in `build/bench/` under `rc140-*.json`. The opening table uses `rc140-final-open.json`. The original open and search runs used `rc140-open.json`, typing used `rc140-typing.json` and the repeats used `rc140-search2.json` and `rc140-scroll2.json`.
+
+Tests used instrumented builds on private Windows desktops. Production package checks verify that the standalone executable excludes test switches and instrumentation. The final change rechecks the default-app timer after first paint. All seven association scenarios passed, including simulated early timer messages. Probes started 3,004–3,012 ms after the delay began. These warm-cache tests do not establish cold-boot times, displayed frame pacing, or results for every computer or document.
+
+Verification covered all ten CTest entries, all 652 CommonMark 0.31.2 examples (normalized HTML and native adapter bounds), reader and editor navigation including 100,000 matches, UI Automation from another process, fullscreen transitions, simulated scale changes, renderer failures and recovery, update policy, restart restoration, and the installer lifecycle. The editor tests exercise failed and refused transfers, conflicting saves, external changes, continuous typing, crash recovery, HTML export and generated PDF output. AddressSanitizer runs covered the reader, editor, integration tests, external accessibility client and native window checks.
+
+No real OS shutdown, physical printer, physical mixed-monitor transition or spoken screen reader session was used. The release pass also ran 62 updater checks with signed test files, including staging and cancellation. The isolated portable replacement and silent NSIS upgrade passed. The updater rejected a modified payload and a file signed by another publisher. The simulated update version now follows the CMake project version.
+
+## Historical measurements
+
 Local x64 MSVC Release measurements, 2026-10-17. Intel Core Ultra 9 185H, 22 logical processors, 63.5 GiB usable RAM; Windows 11 Pro build 26300, 3840×2160 at 225% scaling.
 
 ## Optional editing (unreleased, 2026-10-18)

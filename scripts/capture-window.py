@@ -23,6 +23,9 @@ u.IsWindowVisible.argtypes = [w.HWND]
 g.DeleteObject.argtypes = [w.HANDLE]
 g.DeleteDC.argtypes = [w.HDC]
 u.ReleaseDC.argtypes = [w.HWND, w.HDC]
+client_only = "--client" in sys.argv
+if client_only:
+    sys.argv.remove("--client")
 pid = int(sys.argv[1])
 handles = []
 
@@ -43,14 +46,22 @@ if not handles:
     raise SystemExit("No task-owned window found")
 hwnd = handles[0]
 r = w.RECT()
-u.GetWindowRect(hwnd, c.byref(r))
+if client_only:
+    u.GetClientRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
+    u.ClientToScreen.argtypes = [w.HWND, c.POINTER(w.POINT)]
+    origin = w.POINT()
+    if not u.GetClientRect(hwnd, c.byref(r)) or not u.ClientToScreen(hwnd, c.byref(origin)):
+        raise c.WinError(c.get_last_error())
+    r.left, r.top, r.right, r.bottom = origin.x, origin.y, r.right + origin.x, r.bottom + origin.y
+else:
+    u.GetWindowRect(hwnd, c.byref(r))
 width = r.right - r.left
 height = r.bottom - r.top
 dc = u.GetDC(hwnd)
 memory = g.CreateCompatibleDC(dc)
 bitmap = g.CreateCompatibleBitmap(dc, width, height)
 old = g.SelectObject(memory, bitmap)
-if not u.PrintWindow(hwnd, memory, 2):
+if not u.PrintWindow(hwnd, memory, 3 if client_only else 2):
     raise SystemExit("PrintWindow failed")
 
 
@@ -62,6 +73,7 @@ u.EnumChildWindows.argtypes = [w.HWND, c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM), 
 u.GetWindowRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
 u.GetClientRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
 g.BitBlt.argtypes = [w.HDC, c.c_int, c.c_int, c.c_int, c.c_int, w.HDC, c.c_int, c.c_int, w.DWORD]
+
 
 @c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 def capture_canvas(child, unused):
@@ -80,7 +92,9 @@ def capture_canvas(child, unused):
         canvas_capture = (path, bounds.left - r.left, bounds.top - r.top)
     return True
 
+
 u.EnumChildWindows(hwnd, capture_canvas, 0)
+
 
 class Header(c.Structure):
     _fields_ = [

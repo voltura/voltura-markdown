@@ -1,5 +1,6 @@
 #pragma once
 // Common-control headers require the Windows declarations first.
+#include "native-colors.h"
 #include <windows.h>
 
 #include <algorithm>
@@ -26,13 +27,12 @@ inline LRESULT CALLBACK dialogThemeProc(HWND dialog, UINT msg, WPARAM wp, LPARAM
     auto self = reinterpret_cast<DialogColors *>(data);
     // Insert helpers paint their own rounded controls, retaining the shared title bar theme.
     if (GetPropW(dialog, L"VolturaFieldDialog") &&
-        (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT ||
-         msg == WM_NOTIFY))
+        (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT || msg == WM_NOTIFY))
         return DefSubclassProc(dialog, msg, wp, lp);
     if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT ||
         msg == WM_CTLCOLORBTN || msg == WM_CTLCOLORLISTBOX) {
-        SetTextColor((HDC)wp, self->dark ? RGB(229, 233, 240) : RGB(32, 41, 56));
-        SetBkColor((HDC)wp, self->dark ? RGB(16, 19, 25) : RGB(250, 251, 253));
+        SetTextColor((HDC)wp, nativeColors(self->dark).text);
+        SetBkColor((HDC)wp, nativeColors(self->dark).background);
         return (LRESULT)self->background;
     }
     if (msg == WM_DRAWITEM) {
@@ -42,10 +42,10 @@ inline LRESULT CALLBACK dialogThemeProc(HWND dialog, UINT msg, WPARAM wp, LPARAM
             auto dc = item->hDC;
             int saved = SaveDC(dc);
             auto bg = selected ? (self->dark ? RGB(48, 65, 90) : RGB(220, 233, 250))
-                               : (self->dark ? RGB(16, 19, 25) : RGB(250, 251, 253));
+                               : (nativeColors(self->dark).background);
             SetDCBrushColor(dc, bg);
             FillRect(dc, &item->rcItem, (HBRUSH)GetStockObject(DC_BRUSH));
-            SetTextColor(dc, self->dark ? RGB(229, 233, 240) : RGB(32, 41, 56));
+            SetTextColor(dc, nativeColors(self->dark).text);
             SetBkMode(dc, TRANSPARENT);
             if (item->itemID != (UINT)-1) {
                 UINT lengthMessage = item->CtlType == ODT_LISTBOX ? LB_GETTEXTLEN : CB_GETLBTEXTLEN;
@@ -104,7 +104,7 @@ inline LRESULT CALLBACK dialogThemeProc(HWND dialog, UINT msg, WPARAM wp, LPARAM
             auto rect = draw->rc;
             FillRect(dc, &rect, self->background);
             COLORREF foreground = !enabled ? (self->dark ? RGB(126, 136, 151) : RGB(125, 132, 144))
-                                           : (self->dark ? RGB(229, 233, 240) : RGB(32, 41, 56));
+                                           : (nativeColors(self->dark).text);
             SetTextColor(dc, foreground);
             SetBkMode(dc, TRANSPARENT);
             if (self->messageBox && !choice && !group) {
@@ -115,12 +115,18 @@ inline LRESULT CALLBACK dialogThemeProc(HWND dialog, UINT msg, WPARAM wp, LPARAM
                 bool hot = (draw->uItemState & CDIS_HOT) != 0;
                 bool pressed = (draw->uItemState & CDIS_SELECTED) != 0;
                 COLORREF footer = self->dark ? RGB(23, 28, 37) : RGB(241, 244, 249);
-                COLORREF fill = primary && enabled
-                    ? (pressed ? RGB(30, 86, 165) : hot ? RGB(51, 119, 215) : RGB(40, 104, 194))
-                    : (self->dark ? (pressed ? RGB(50, 61, 78) : hot ? RGB(44, 53, 69) : RGB(32, 39, 51))
-                                  : (pressed ? RGB(221, 228, 238) : hot ? RGB(235, 240, 247) : RGB(255, 255, 255)));
+                COLORREF fill = primary && enabled ? (pressed ? RGB(30, 86, 165)
+                                                      : hot   ? RGB(51, 119, 215)
+                                                              : RGB(40, 104, 194))
+                                                   : (self->dark ? (pressed ? RGB(50, 61, 78)
+                                                                    : hot   ? RGB(44, 53, 69)
+                                                                            : RGB(32, 39, 51))
+                                                                 : (pressed ? RGB(221, 228, 238)
+                                                                    : hot   ? RGB(235, 240, 247)
+                                                                            : RGB(255, 255, 255)));
                 COLORREF border = primary && enabled ? fill
-                    : self->dark ? RGB(66, 77, 95) : RGB(203, 212, 225);
+                                  : self->dark       ? RGB(66, 77, 95)
+                                                     : RGB(203, 212, 225);
                 SelectObject(dc, GetStockObject(DC_BRUSH));
                 SetDCBrushColor(dc, footer);
                 FillRect(dc, &rect, (HBRUSH)GetStockObject(DC_BRUSH));
@@ -135,16 +141,18 @@ inline LRESULT CALLBACK dialogThemeProc(HWND dialog, UINT msg, WPARAM wp, LPARAM
                 GetWindowTextW(button, label, 128);
                 UINT flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
                 auto state = SendMessageW(button, WM_QUERYUISTATE, 0, 0);
-                if (state & UISF_HIDEACCEL) flags |= DT_HIDEPREFIX;
+                if (state & UISF_HIDEACCEL)
+                    flags |= DT_HIDEPREFIX;
                 DrawTextW(dc, label, -1, &rect, flags);
                 if ((draw->uItemState & CDIS_FOCUS) && !(state & UISF_HIDEFOCUS)) {
                     int inset = MulDiv(3, dpi, 96);
                     InflateRect(&rect, -inset, -inset);
-                    SetDCPenColor(dc, primary ? RGB(255, 255, 255)
-                                           : self->dark ? RGB(122, 177, 255) : RGB(40, 104, 194));
+                    SetDCPenColor(dc, primary      ? RGB(255, 255, 255)
+                                      : self->dark ? RGB(122, 177, 255)
+                                                   : RGB(40, 104, 194));
                     SelectObject(dc, GetStockObject(NULL_BRUSH));
-                    RoundRect(dc, rect.left, rect.top, rect.right - 1, rect.bottom - 1,
-                              radius / 2, radius / 2);
+                    RoundRect(dc, rect.left, rect.top, rect.right - 1, rect.bottom - 1, radius / 2,
+                              radius / 2);
                 }
                 RestoreDC(dc, saved);
                 return CDRF_SKIPDEFAULT;
@@ -186,7 +194,7 @@ inline LRESULT CALLBACK dialogThemeProc(HWND dialog, UINT msg, WPARAM wp, LPARAM
                     rect.left += MulDiv(8, GetDpiForWindow(dialog), 96);
                     rect.top = draw->rc.top;
                     SetBkMode(dc, OPAQUE);
-                    SetBkColor(dc, self->dark ? RGB(16, 19, 25) : RGB(250, 251, 253));
+                    SetBkColor(dc, nativeColors(self->dark).background);
                     flags = (flags & ~(DT_CENTER | DT_VCENTER)) | DT_LEFT;
                 } else if (draw->uItemState & CDIS_SELECTED)
                     OffsetRect(&rect, 1, 1);
@@ -260,9 +268,9 @@ inline LRESULT CALLBACK dialogGroupProc(HWND window, UINT msg, WPARAM wp, LPARAM
         RECT rect{};
         GetClientRect(window, &rect);
         FillRect(dc, &rect, colors->background);
-        auto foreground = colors->dark ? RGB(229, 233, 240) : RGB(32, 41, 56);
+        auto foreground = nativeColors(colors->dark).text;
         SetTextColor(dc, foreground);
-        SetBkColor(dc, colors->dark ? RGB(16, 19, 25) : RGB(250, 251, 253));
+        SetBkColor(dc, nativeColors(colors->dark).background);
         SelectObject(dc, (HFONT)SendMessageW(window, WM_GETFONT, 0, 0));
         auto pen = CreatePen(PS_SOLID, 1, foreground);
         SelectObject(dc, pen);
@@ -297,7 +305,7 @@ inline LRESULT CALLBACK dialogSpinProc(HWND window, UINT msg, WPARAM wp, LPARAM 
         int saved = SaveDC(dc);
         RECT rect{};
         GetClientRect(window, &rect);
-        auto foreground = colors->dark ? RGB(229, 233, 240) : RGB(32, 41, 56);
+        auto foreground = nativeColors(colors->dark).text;
         FillRect(dc, &rect, colors->background);
         SelectObject(dc, GetStockObject(DC_PEN));
         SetDCPenColor(dc, foreground);
@@ -326,6 +334,8 @@ inline LRESULT CALLBACK dialogSpinProc(HWND window, UINT msg, WPARAM wp, LPARAM 
 }
 inline void themeDialog(HWND dialog, bool dark, bool messageBox = false) {
     auto colors = (DialogColors *)GetPropW(dialog, L"VolturaDialogColors");
+    if (contrastMode && !colors)
+        return; // Windows owns the native dialog colors in contrast themes.
     if (!colors) {
         colors = new DialogColors{};
         if (!SetWindowSubclass(dialog, dialogThemeProc, 1, (DWORD_PTR)colors)) {
@@ -351,10 +361,10 @@ inline void themeDialog(HWND dialog, bool dark, bool messageBox = false) {
     }
     if (colors->background)
         DeleteObject(colors->background);
-    colors->background = CreateSolidBrush(dark ? RGB(16, 19, 25) : RGB(250, 251, 253));
+    colors->background = CreateSolidBrush(nativeColors(dark).background);
     BOOL night = dark;
     DwmSetWindowAttribute(dialog, 20, &night, sizeof(night));
-    COLORREF caption = dark ? RGB(16, 19, 25) : RGB(250, 251, 253);
+    COLORREF caption = nativeColors(dark).background;
     DwmSetWindowAttribute(dialog, 35, &caption, sizeof(caption));
     EnumChildWindows(
         dialog,
@@ -379,9 +389,9 @@ inline void themeDialog(HWND dialog, bool dark, bool messageBox = false) {
                                  : L"Explorer"),
                     nullptr);
             if (wcscmp(name, WC_LISTVIEWW) == 0) {
-                ListView_SetBkColor(child, night ? RGB(16, 19, 25) : RGB(250, 251, 253));
-                ListView_SetTextBkColor(child, night ? RGB(16, 19, 25) : RGB(250, 251, 253));
-                ListView_SetTextColor(child, night ? RGB(229, 233, 240) : RGB(32, 41, 56));
+                ListView_SetBkColor(child, nativeColors(night != 0).background);
+                ListView_SetTextBkColor(child, nativeColors(night != 0).background);
+                ListView_SetTextColor(child, nativeColors(night != 0).text);
             }
             return TRUE;
         },

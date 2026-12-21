@@ -18,7 +18,9 @@ Before publishing, commit reviewed changes on `main`, push normally, then run `s
 
 Builds/tests the app, runs CommonMark/package checks, builds Setup, and writes preview assets under ignored `build/releases/<version>/`: both executables, `SHA256SUMS.txt`, `RELEASE-NOTES.md`, and `release-manifest.json`. A configured local certificate signs both executables automatically. Preparation does not publish or modify Git.
 
-Version comes from `CMakeLists.txt`; synchronize executable metadata, package-verifier expectations, and `docs/releases/<version>.md`. Use `-NotesPath` for alternative reviewed notes. Placeholders are rejected. Existing release directories are not overwritten; inspect partial output after a failed run. Never reuse a published version for changed assets.
+Set the version in `CMakeLists.txt` and add `docs/releases/<version>.md`. CMake generates the app version for About and the Windows resources. Package verification checks the fixed numeric and visible text versions against the same source. Use `-NotesPath` for alternative reviewed notes. Placeholders are rejected. Existing release directories are not overwritten; inspect partial output after a failed run. Never reuse a published version for changed assets.
+
+To run the isolated installer lifecycle against a built candidate while keeping a previous signed distribution in place, run `.\scripts\test-installer.ps1 -AppBinary .\build\Release\vmd.exe`. It verifies the production binary and uses a separate test installation, shortcut and registry entry.
 
 ## Sign locally
 
@@ -81,7 +83,7 @@ After a network failure, inspect the remote release before retrying. Re-download
 - [x] Maintainer reports clean Windows execution without developer runtimes verified (2026-10-17).
 - [x] Installer lifecycle automation passes; maintainer reports default association checks completed (2026-10-17). Developer associations remain unchanged.
 - [x] Simulated mixed-DPI changes, fullscreen restoration, keyboard/copy/search, and both themes pass. Physical monitor movement remains additional hardware coverage.
-- [x] Startup, memory and frame delivery recorded in PERFORMANCE.md. Separate reboot launches pass at 232 ms / 564 ms; 59.6 displayed updates/s measured. Small-file warm target miss accepted by maintainer for 1.0; hardware rendering retained. Executable below 1 MiB.
+- [ ] Compare startup, search, typing, scrolling, memory and package sizes against the previous release. Record the results and any hardware coverage gaps in [Performance](../PERFORMANCE.md).
 - [ ] Record source/toolchain, checks, artifact identity, and signing state in the manifest.
 - [ ] Re-download published assets and verify hashes.
 
