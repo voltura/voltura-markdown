@@ -3,158 +3,184 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#10141c">
-  <meta name="description" content="A fast Markdown reader and editor for Windows 10 and 11 with live preview, formatting helpers, and validation. Portable executable or Windows installer.">
-  <meta property="og:title" content="Voltura Markdown — Markdown reader and editor for Windows">
-  <meta property="og:description" content="Read and edit Markdown on Windows with live preview, formatting helpers, validation, search, fullscreen, and light and dark themes.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#050e19">
+  <title>Voltura Markdown — Fast Markdown reader and editor for Windows</title>
+  <meta name="description" content="Open a README, search long documents and edit Markdown with a live preview. Free native Windows app with portable and installer downloads.">
+  <link rel="canonical" href="https://markdown.voltura.se/">
+  <link rel="icon" href="assets/icon.png" type="image/png">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Voltura Markdown">
   <meta property="og:url" content="https://markdown.voltura.se/">
-  <meta property="og:image" content="https://markdown.voltura.se/assets/social-preview.png?v=reader-editor">
-  <meta property="og:image:secure_url" content="https://markdown.voltura.se/assets/social-preview.png?v=reader-editor">
+  <meta property="og:title" content="Voltura Markdown — Markdown, at full speed.">
+  <meta property="og:description" content="A small, native Markdown reader and editor for Windows. Search large files, preview edits and copy code. Free to download.">
+  <meta property="og:image" content="https://markdown.voltura.se/assets/social-preview.png?v=islands-1">
+  <meta property="og:image:secure_url" content="https://markdown.voltura.se/assets/social-preview.png?v=islands-1">
   <meta property="og:image:type" content="image/png">
-  <meta property="og:image:width" content="1731">
-  <meta property="og:image:height" content="909">
-  <meta property="og:image:alt" content="Voltura Markdown — a fast Markdown reader and editor for Windows. Free, portable or installed.">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Voltura Markdown for Windows showing Island notes, a sunset panorama and a checklist in dark mode.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Voltura Markdown — Markdown reader and editor for Windows">
-  <meta name="twitter:description" content="A fast Markdown reader and editor for Windows with live preview, formatting helpers, and validation. Portable or installed.">
-  <meta name="twitter:image" content="https://markdown.voltura.se/assets/social-preview.png?v=reader-editor">
-  <meta name="twitter:image:alt" content="Voltura Markdown — a fast Markdown reader and editor for Windows. Free, portable or installed.">
-  <link rel="canonical" href="https://markdown.voltura.se/">
-  <link rel="icon" href="assets/icon.png" type="image/png">
+  <meta name="twitter:title" content="Voltura Markdown — Markdown, at full speed.">
+  <meta name="twitter:description" content="A small, native Markdown reader and editor with live preview. Free for Windows 10 and 11.">
+  <meta name="twitter:image" content="https://markdown.voltura.se/assets/social-preview-light.png?v=islands-1">
+  <meta name="twitter:image:alt" content="Voltura Markdown for Windows showing Island notes, a sunset panorama and a checklist in light mode.">
+  <link rel="preload" href="assets/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="site.js"></script>
   <link rel="stylesheet" href="styles.css">
-  <title>Voltura Markdown — Markdown reader and editor for Windows</title>
 </head>
 <body>
+  <svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="system" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="14" rx="2"/><path d="M12 17.5V21m-4 0h8"/></symbol>
+    <symbol id="moon" viewBox="0 0 24 24"><path d="M20.9 14.1A9.2 9.2 0 0 1 9.9 3.1a9.2 9.2 0 1 0 11 11Z"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4.2 4.2l2.1 2.1m11.4 11.4 2.1 2.1m0-15.6-2.1 2.1M6.3 17.7l-2.1 2.1"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6.5 5H19v12.5"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="zoom" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="M10.5 7v7M7 10.5h7m2 5.5 5.5 5.5"/></symbol>
+    <symbol id="windows" viewBox="0 0 24 24"><path d="M2 4.9 22 2v20L2 19.1zm0 7.1h20M10.5 3.7v16.6"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M5 2h10l5 5v15H5zM14 2v6h6"/></symbol>
+    <symbol id="save" viewBox="0 0 24 24"><path d="M12 2v14m-6-6 6 6 6-6M3 20.5h18"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="M5 5l14 14m0-14L5 19"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="m6 4 13 8-13 8Z"/></symbol>
+  </svg>
   <a class="skip" href="#main">Skip to content</a>
-  <header class="wrap navigation">
-    <a class="brand" href="./" aria-label="Voltura Markdown home"><img src="assets/icon.png" width="48" height="48" alt=""><span>Voltura <strong>Markdown</strong></span></a>
-    <nav aria-label="Main navigation"><a href="#reading">Read and edit</a><a href="#download">Download</a><a href="https://github.com/voltura/voltura-markdown">GitHub <span aria-hidden="true">↗</span></a></nav>
+  <div class="light" aria-hidden="true"></div>
+  <header class="wrap top">
+    <a class="brand" href="./" aria-label="Voltura Markdown home">
+      <img src="assets/icon.png" width="60" height="60" alt="">Voltura Markdown
+    </a>
+    <nav aria-label="Main navigation">
+      <a href="#reading">Read and edit</a>
+      <a href="#download">Download</a>
+      <a href="https://github.com/voltura/voltura-markdown">GitHub <svg aria-hidden="true"><use href="#external"/></svg></a>
+    </nav>
+    <fieldset class="themes" hidden>
+      <legend class="sr">Appearance</legend>
+      <label title="System"><input type="radio" name="theme" value="system" aria-label="System" checked><svg aria-hidden="true"><use href="#system"/></svg></label>
+      <label title="Dark"><input type="radio" name="theme" value="dark" aria-label="Dark"><svg aria-hidden="true"><use href="#moon"/></svg></label>
+      <label title="Light"><input type="radio" name="theme" value="light" aria-label="Light"><svg aria-hidden="true"><use href="#sun"/></svg></label>
+    </fieldset>
   </header>
   <main id="main">
-    <section class="wrap hero" aria-labelledby="hero-title">
-      <div class="intro">
-        <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span> Voltura Markdown</p>
-        <h1 id="hero-title">Markdown reader<br><span>and editor.</span></h1>
-        <p class="lead">Read and edit .md files in a small, fast Windows app. Use formatting helpers, live preview, and validation. Choose a portable executable or Windows installer.</p>
-        <div class="actions"><a class="button primary" href="#download"><svg width="18" height="18" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M1 1h8v8H1zm10 0h8v8h-8zM1 11h8v8H1zm10 0h8v8h-8z"/></svg>Get Voltura Markdown <span aria-hidden="true">↓</span></a><a class="text-link" href="#reading">See features <span aria-hidden="true">→</span></a></div>
-        <p class="fine">Free · Windows 10 / 11 · Portable or installed</p>
-      </div>
-      <figure class="hero-art">
-        <div class="art-orbit" aria-hidden="true"></div>
-        <div class="reading-window" aria-hidden="true">
-          <div class="window-top">
-            <span class="window-filename">Project notes.md</span>
-            <span class="window-actions">
-              <span><svg viewBox="0 0 24 24"><path d="M3 19V5h6l3 3h9v11H3Z M3 10h18"/></svg></span>
-              <span><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg></span>
-              <span><svg viewBox="0 0 24 24"><path d="m8 5-6 7 6 7m8-14 6 7-6 7M14 2l-4 20"/></svg></span>
-              <span><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/></svg></span>
-              <span><svg viewBox="0 0 24 24"><path d="M9 3H3v6m12-6h6v6M3 15v6h6m6 0h6v-6"/></svg></span>
-              <span><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></span>
-              <span><svg viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></svg></span>
-            </span>
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="wave" aria-hidden="true"></div>
+      <div class="wrap hero-grid">
+        <div class="intro">
+          <h1 id="hero-title">Markdown,<br><span>at full speed.</span></h1>
+          <p class="lead">Open a README, search a long document, or edit with a live preview. One small, native Windows app.</p>
+          <div class="actions">
+            <a class="button primary" href="#download">
+              <svg class="win" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 4.9 10 3.7v7.6H2zm9.5-1.4L22 2v9.3H11.5zM2 12.7h8v7.6l-8-1.2zm9.5 0H22V22l-10.5-1.5z"/></svg>Download for Windows
+            </a>
+            <a class="action-link" href="#reading">See it in action <svg aria-hidden="true"><use href="#down"/></svg></a>
           </div>
-          <div class="paper">
-            <span class="paper-eyebrow">Release checklist</span>
-            <div class="sample-title">Project notes</div>
-            <p>Review the documentation and prepare the next release.</p>
-            <div class="sample-quote">Check the download links before publishing.</div>
-            <div class="sample-rule"></div>
-            <div class="sample-heading">Tasks</div>
-            <div class="sample-task"><span class="tick">✓</span> Review changes</div>
-            <div class="sample-task"><span class="tick empty"></span> Publish release</div>
-          </div>
-          <div class="sample-scrollbar"></div>
+          <p class="requirements">Free for Windows 10 and 11 · 64-bit</p>
         </div>
-        <img class="floating-icon" src="assets/icon.png" width="1024" height="1024" alt="Layered document with a cyan lightning bolt, the Voltura Markdown app icon" fetchpriority="high">
-        <figcaption><span>Illustrated preview of the reader.</span></figcaption>
-      </figure>
-    </section>
-    <section class="wrap reading-section" id="reading" aria-labelledby="reading-title">
-      <div class="section-intro"><p class="eyebrow">Features</p><h2 id="reading-title">Read Markdown.<br>Edit the source.</h2><p>Open notes, README files, and documentation. Edit when you need to, with live preview and helpful Markdown controls.</p></div>
-      <div class="features">
-        <article><span class="feature-icon" aria-hidden="true">↗</span><h3>Portable or installed</h3><p>Run one executable without installing it, or use Windows Setup for a Start menu shortcut.</p></article>
-        <article><span class="feature-icon" aria-hidden="true">⛶</span><h3>Fullscreen and themes</h3><p>Switch between fullscreen and a normal window. Choose a light or dark theme and adjust text size.</p></article>
-        <article><span class="feature-icon code-icon" aria-hidden="true">&lt;/&gt;</span><h3>Source and live preview</h3><p>Wide edit windows show source and synchronized preview side by side. Use the heading outline, export HTML, or print to PDF.</p></article>
-        <article><span class="feature-icon" aria-hidden="true">⌕</span><h3>Markdown helpers</h3><p>Insert headings, links, images, lists, and code blocks. Edit table rows and columns, find and replace text, and follow validation warnings.</p></article>
-        <article><span class="feature-icon code-icon" aria-hidden="true">{ }</span><h3>Copy and read code</h3><p>Copy a complete code block with one click. Common language labels get basic syntax coloring, and inline code has a subtle background.</p></article>
-        <article><span class="feature-icon" aria-hidden="true">▦</span><h3>Tables, pictures, and badges</h3><p>Read HTML tables with merged cells, captions, nested tables, and images. Pictures can follow the app theme; SVG badges stay sharp and adjacent Markdown badges wrap together.</p></article>
+        <a class="window hero-window" href="assets/reader-dark.webp" data-shot="reader"
+           aria-label="Enlarge the Island notes reader preview" data-alt="Island notes in Voltura Markdown with a sunset over the Stockholm archipelago and a Saturday checklist.">
+          <noscript><img src="assets/reader-dark.webp" width="2097" height="1541" alt="Island notes in the Markdown reader"></noscript>
+        </a>
       </div>
-      <div class="keyboard-note"><span>Keyboard shortcuts</span><p><kbd>F11</kbd> Fullscreen <span aria-hidden="true">·</span> <kbd>Ctrl</kbd> + <kbd>F</kbd> Find <span aria-hidden="true">·</span> <kbd>F1</kbd> Help</p></div>
     </section>
-    <section class="download-section" id="download" aria-labelledby="download-title">
+    <section class="wrap reading" aria-labelledby="reading-title" id="reading">
+      <h2 id="reading-title">Read and edit</h2>
+      <div class="showcase">
+        <div class="features" aria-label="Explore the app">
+          <a id="feature-split" href="assets/split-dark.webp" data-view="split"
+             data-alt="Markdown source and its live preview side by side, with a checklist, a quote and a local image.">
+            <span>Live preview</span>
+            <span class="description">Write Markdown on the left and see it take shape on the right. Scroll either pane to follow along.</span>
+          </a>
+          <a id="feature-search" href="assets/search-dark.webp" data-view="search"
+             data-alt="Find in a file with all six occurrences of ferry highlighted, the active match and scrollbar markers.">
+            <span>Find in a file</span>
+            <span class="description">Jump to the first match as the rest are counted. Step through results in either direction.</span>
+          </a>
+          <a id="feature-code" href="assets/code-dark.webp" data-view="code"
+             data-alt="An island route with a trip table and a JavaScript code block with syntax coloring and a copy button.">
+            <span>Code and tables</span>
+            <span class="description">Copy a complete code block in one click. Read wide tables, syntax colors and inline images.</span>
+          </a>
+        </div>
+        <div id="preview">
+          <a class="window demo-window" href="assets/split-dark.webp" data-shot="split" aria-label="Enlarge live preview">
+            <noscript><img src="assets/split-dark.webp" width="2498" height="1609" alt="Editor and live preview side by side"></noscript>
+          </a>
+          <a href="assets/split-dark.webp" class="enlarge"><svg aria-hidden="true"><use href="#zoom"/></svg>Enlarge preview</a>
+        </div>
+      </div>
+    </section>
+    <section class="download" id="download" aria-labelledby="download-title">
+      <div class="wave" aria-hidden="true"></div>
       <div class="wrap">
-        <div class="section-intro"><p class="eyebrow">Download</p><h2 id="download-title">Get Voltura Markdown</h2><p>Free for Windows 10 and 11, 64-bit. Choose portable or Windows Setup.</p></div>
-        <p class="release-note"><span class="status-dot" aria-hidden="true"></span> Version 1.3.9 is available. Choose portable or Windows Setup.</p>
+        <h2 id="download-title">Get Voltura Markdown</h2>
+        <p class="lead" id="version">Free for Windows 10 and 11 · 64-bit · Version 1.4.0</p>
         <div class="downloads">
-          <article class="download-card"><div class="card-heading"><span class="card-tag">Per-user installation</span><h3>Windows Setup</h3></div><p>Install for your Windows account, with a Start menu shortcut and removal through Windows Settings.</p><ul><li>Installs for your account</li><li>Keeps your documents and preferences</li><li>Optional default-reader setup</li></ul><a class="button primary" href="https://github.com/voltura/voltura-markdown/releases/download/v1.3.9/VolturaMarkdown-Setup-1.3.9-win-x64.exe" aria-describedby="setup-availability">Download Setup <span aria-hidden="true">↓</span></a><p class="download-detail" id="setup-availability">Windows 10 / 11 x64 · Version 1.3.9</p></article>
-          <article class="download-card"><div class="card-heading"><span class="card-tag">Single executable</span><h3>Portable</h3></div><p>Download vmd.exe, keep it in a folder of your choice, and run it to open a Markdown file.</p><ul><li>No installation</li><li>No administrator access</li><li>Run <strong>vmd.exe</strong> and choose your document</li></ul><a class="button secondary" href="https://github.com/voltura/voltura-markdown/releases/download/v1.3.9/vmd.exe" aria-describedby="portable-availability">Download portable <span aria-hidden="true">↓</span></a><p class="download-detail" id="portable-availability">vmd.exe · Windows 10 / 11 x64 · Version 1.3.9</p></article>
+          <article>
+            <h3><svg aria-hidden="true"><use href="#windows"/></svg>Windows Setup</h3>
+            <p>Install for your account with a Start menu shortcut.</p>
+            <a class="button primary" href="https://github.com/voltura/voltura-markdown/releases/download/v1.4.0/VolturaMarkdown-Setup-1.4.0-win-x64.exe" aria-describedby="version"><svg aria-hidden="true"><use href="#save"/></svg>Download Setup</a>
+          </article>
+          <article>
+            <h3><svg aria-hidden="true"><use href="#file"/></svg>Portable</h3>
+            <p>Run vmd.exe from any folder without installing it.</p>
+            <a class="button secondary" href="https://github.com/voltura/voltura-markdown/releases/download/v1.4.0/vmd.exe" aria-describedby="version"><svg aria-hidden="true"><use href="#save"/></svg>Download portable</a>
+          </article>
         </div>
-        <p class="release-link">Release notes and previous downloads: <a href="https://github.com/voltura/voltura-markdown/releases">See all releases <span aria-hidden="true">↗</span></a></p>
+        <a class="inline" href="https://github.com/voltura/voltura-markdown/releases">See all releases <svg aria-hidden="true"><use href="#external"/></svg></a>
       </div>
     </section>
     <section class="wrap questions" aria-labelledby="questions-title">
-      <div class="section-intro"><p class="eyebrow">Help</p><h2 id="questions-title">Questions and answers</h2></div>
-      <div class="question-list">
+      <div>
+        <h2 id="questions-title">Questions and answers</h2>
+        <a class="inline" href="https://github.com/voltura/voltura-markdown/blob/main/docs/USER-GUIDE.md">User guide <svg aria-hidden="true"><use href="#external"/></svg></a>
+      </div>
+      <div class="answers">
         <details>
           <summary>How do I open my Markdown files?</summary>
-          <div class="faq-answer">
-            <p>Choose whichever is easiest:</p>
-            <ul>
-              <li><strong>Open the app</strong> and choose a file.</li>
-              <li><strong>Drag a .md file</strong> onto the reader window.</li>
-              <li><strong>Using the portable copy?</strong> Drag a document onto <strong>vmd.exe</strong>.</li>
-            </ul>
-            <p>Opening the app without a document starts in a window. Opening a document starts fullscreen unless Start fullscreen is disabled. Press <kbd>F11</kbd> to switch modes.</p>
-          </div>
+          <p>Choose the folder icon, drag a file onto the reader or drop it on <strong>vmd.exe</strong>. The portable version runs without administrator access.</p>
+          <p>Opening a file starts in fullscreen unless you turn off <strong>Start fullscreen</strong>. Press <kbd>F11</kbd> to switch modes. Use the sun button to change the theme or choose <strong>Use Windows theme</strong> in the menu.</p>
         </details>
         <details>
           <summary>Can I make it my default Markdown reader?</summary>
-          <div class="faq-answer">
-            <p><strong>Yes. With Setup:</strong> select <strong>Choose as default Markdown reader</strong> on the final screen. The option starts unchecked.</p>
-            <p><strong>From the reader:</strong></p>
-            <ol>
-              <li>Keep the app in its permanent location.</li>
-              <li>Open the three-dot menu and choose <strong>Register for .md files</strong>.</li>
-              <li>In Windows Default apps, choose <strong>Voltura Markdown</strong> for <strong>.md</strong>.</li>
-            </ol>
-            <p>Both options open Windows Default apps. You confirm the final choice there.</p>
-          </div>
+          <p>Select <strong>Choose as default Markdown reader</strong> on the last page of Setup. This option starts unchecked.</p>
+          <p>For a portable copy, put the app in its permanent folder and choose <strong>Register for .md files</strong> in the three-dot menu. In either case, confirm <strong>Voltura Markdown</strong> for <strong>.md</strong> in Windows Default apps.</p>
         </details>
         <details>
           <summary>Can I edit a document?</summary>
-          <div class="faq-answer">
-            <p>Choose <strong>Edit Markdown</strong> from the three-dot menu or press <kbd>Ctrl</kbd> + <kbd>E</kbd>. Insert headings, tables, links, images or placeholders, lists, and code blocks. Wide windows start with <strong>Live</strong> source and preview side by side. Smaller windows start with the source/preview toggle; enabling Live stacks the panes. Save with <kbd>Ctrl</kbd> + <kbd>S</kbd> and choose <strong>View mode</strong> to return to reading.</p>
-            <p><kbd>Ctrl</kbd> + <kbd>N</kbd> creates a new draft. Find/Replace, table editing, clipboard images, and local crash-recovery snapshots help with longer edits. Files save only when you choose Save. <strong>Edit file with…</strong> still opens another app.</p>
-          </div>
+          <p>Press <kbd>Ctrl</kbd> + <kbd>E</kbd> to edit or <kbd>Ctrl</kbd> + <kbd>N</kbd> to start a new draft. Use the toolbar to insert headings, links, lists, images, tables and code. Preview beside the source in a wide window or stack the panes in a smaller one.</p>
+          <p>Find and replace text, paste images, change table rows and columns, and follow validation warnings. Export HTML or print to PDF when you want to share a copy.</p>
+          <p>Local recovery snapshots protect work in progress. Your file changes only when you save with <kbd>Ctrl</kbd> + <kbd>S</kbd> or the Save button. <strong>Edit file with…</strong> opens another app.</p>
+          <p>Choose <strong>Split</strong> to edit beside the preview and <strong>Read</strong> to return to reading.</p>
         </details>
         <details>
           <summary>Which HTML and code features are supported?</summary>
-          <div class="faq-answer">
-            <p>HTML tables support merged cells, captions, nested tables, images, and alignment hints. Images respect width and height; pictures can use light/dark sources. Small text, subscripts, superscripts, and keyboard keys retain their formatting. Colored links show their destination on hover.</p>
-            <p>Code blocks have a copy icon and basic syntax coloring for PowerShell, JavaScript/TypeScript, C#, C/C++, Python, JSON/JSONC, SQL, and shell/Bash. Menus, dialogs, file/print pickers, and editor scrollbars follow the app theme.</p>
-            <p>This is a native presentation subset: CSS and scripts are not executed. Exceptionally large rich table bands show readable child blocks instead of table geometry. See the <a href="https://github.com/voltura/voltura-markdown/blob/main/docs/COMPATIBILITY.md">supported formats and limits</a> for details.</p>
-          </div>
+          <p>Read tables with merged cells, captions, nested tables and aligned images. Pictures can follow the app theme. Small text, keyboard keys, subscripts and superscripts keep their styling.</p>
+          <p>Common language labels enable syntax colors. Copy a whole code block with one click. The reader handles a subset of HTML and ignores scripts and stylesheets. Very large tables may show their contents as readable blocks. See the <a href="https://github.com/voltura/voltura-markdown/blob/main/docs/COMPATIBILITY.md">supported formats and limits</a>.</p>
         </details>
         <details>
           <summary>How do I update or remove it?</summary>
-          <div class="faq-answer">
-            <p><strong>Close the reader first.</strong></p>
-            <ul>
-              <li><strong>Update a portable copy:</strong> replace it with the new <strong>vmd.exe</strong>.</li>
-              <li><strong>Update an installed copy:</strong> run the newer Setup.</li>
-              <li><strong>Uninstall:</strong> remove Voltura Markdown through Windows Installed apps.</li>
-            </ul>
-            <p>Your documents and saved preferences are preserved.</p>
-            <p>Optional <strong>Automatic updates</strong> in the three-dot menu downloads newer stable releases after signature and checksum verification and installs on close. It is off by default. Manual updates restore unchanged open documents and reading positions; modified drafts defer update restarts.</p>
-          </div>
+          <p>Close the reader and replace <strong>vmd.exe</strong> to update a portable copy. For an installed copy, run the newer Setup. To remove an installed copy, use Windows Installed apps. Your documents and preferences stay in place.</p>
+          <p><strong>Automatic updates</strong> is off by default. If enabled, the app verifies the signature and checksum of a new stable release and installs it on close. Manual updates reopen unchanged files at their previous positions. Unsaved drafts defer restarts.</p>
         </details>
       </div>
     </section>
   </main>
-  <footer class="wrap footer"><a class="brand" href="./"><img src="assets/icon.png" width="40" height="40" alt=""><span>Voltura <strong>Markdown</strong></span></a><p>Made by Joakim Skoglund · Voltura AB</p><nav aria-label="Footer links"><a href="https://voltura.se/">voltura.se <span aria-hidden="true">↗</span></a><a href="https://github.com/voltura/voltura-markdown">GitHub repository <span aria-hidden="true">↗</span></a></nav></footer>
+  <footer class="wrap footer">
+    <a class="brand" href="./"><img src="assets/icon.png" width="48" height="48" alt="">Voltura Markdown</a>
+    <p>Made by Joakim Skoglund · Voltura AB</p>
+    <nav aria-label="Footer links">
+      <a href="https://voltura.se/">voltura.se <svg aria-hidden="true"><use href="#external"/></svg></a>
+      <a href="https://github.com/voltura/voltura-markdown">GitHub <svg aria-hidden="true"><use href="#external"/></svg></a>
+      <button id="motion" type="button" aria-label="Pause background motion" title="Pause background motion" hidden><svg aria-hidden="true"><use href="#pause"/></svg></button>
+    </nav>
+  </footer>
+  <dialog aria-label="Enlarged app preview">
+    <form method="dialog"><button class="dismiss" aria-label="Close preview"><svg aria-hidden="true"><use href="#close"/></svg></button></form>
+    <div class="zoomed"></div>
+  </dialog>
 </body>
 </html>
