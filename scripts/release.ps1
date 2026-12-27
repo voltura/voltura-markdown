@@ -44,7 +44,7 @@ if ([bool]$CertificateThumbprint -ne [bool]$TimestampUrl) { throw 'Signing requi
 if ($CertificateThumbprint -and $CertificateThumbprint -notmatch '^[A-Fa-f0-9]{40}$') { throw 'Invalid certificate thumbprint.' }
 if ($AllowSelfSigned -and !$CertificateThumbprint) { throw '-AllowSelfSigned requires a signing certificate.' }
 if ($CertificateThumbprint) {
-    & (Join-Path $PSScriptRoot 'sign.ps1') -Path (Join-Path $repo 'dist\vmd.exe') -CertificateThumbprint $CertificateThumbprint -TimestampUrl $TimestampUrl -ValidateOnly
+    & (Join-Path $PSScriptRoot 'sign.ps1') -Path (Join-Path $repo 'dist\vmd.exe') -CertificateThumbprint $CertificateThumbprint -TimestampUrl $TimestampUrl -AllowSelfSigned:$AllowSelfSigned -ValidateOnly
 }
 if ($Publish -and !$Repository) { throw 'Publishing requires -Repository owner/name.' }
 if ($Repository -and !$Publish) { throw '-Repository is used only with the explicit -Publish switch.' }

@@ -14,6 +14,7 @@ $parameters = @{
     CertificateThumbprint = $configuration.certificateThumbprint
     AllowSelfSigned = [bool]$configuration.allowSelfSigned
 }
+& (Join-Path $PSScriptRoot 'sign.ps1') -Path $signed -TimestampUrl $configuration.timestampUrl @parameters -ValidateOnly
 & (Join-Path $PSScriptRoot 'sign.ps1') -Path $signed -TimestampUrl $configuration.timestampUrl @parameters
 $verified = & (Join-Path $PSScriptRoot 'verify-signature.ps1') -Path $signed @parameters
 if (!$verified.digestVerified -or !$verified.timestamped) { throw 'Signed fixture failed verification.' }
