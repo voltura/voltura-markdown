@@ -7,6 +7,7 @@ Voltura Markdown's own application source, documentation, and current artwork ar
 - Source: [mity/md4c](https://github.com/mity/md4c).
 - Pinned revision: `60e8065cfccd5d7ac561115f9a9bfbdf811f5cc9`.
 - Vendored files: `third_party/md4c/`.
+- Local changes expose source locations for editing and validation, preserve raw link destinations and recognize block starts after Markdown tables.
 - Copyright and complete MIT terms: [retained upstream license](third_party/md4c/LICENSE.md).
 - Included in the application; its notice is embedded in About / open-source licenses.
 

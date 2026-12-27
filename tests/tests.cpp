@@ -67,6 +67,14 @@ int wmain(int argc, wchar_t **argv) {
             return 0;
         }
         {
+            for (size_t size : {1u, 250u, 252u, 254u, 255u, 256u, 257u}) {
+                auto prefix = std::wstring(size, L'a');
+                for (auto suffix : {L"", L"å", L"🙂", L"猫z"}) {
+                    auto line = prefix + suffix;
+                    require(parse(line).text == line + L"\n",
+                            "ASCII and mixed UTF-8 spans at the short-text boundary");
+                }
+            }
             auto longLine = std::wstring(8191, L'a') + L"🙂" + std::wstring(8194, L'ö') + L"界";
             auto sample = parse(longLine, nullptr, 0xffffffff, true);
             require(sample.text == longLine + L"\n" && sample.blocks.size() >= 3,

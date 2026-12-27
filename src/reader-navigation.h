@@ -86,20 +86,62 @@ class ReadingHistory {
         return mark;
     }
 };
+// Build on the first keyboard link request only. Table continuation rows can
+// interleave the runs of two different cells in layout order.
+struct DocumentLinks {
+    std::weak_ptr<const Document> snapshot;
+    std::vector<const Run *> runs;
+    std::pair<const Run *, const Run *> find(const std::shared_ptr<Document> &doc, uint32_t from,
+                                             bool previous) {
+        if (snapshot.lock() != doc) {
+            runs.clear();
+            for (const auto &block : doc->blocks)
+                for (const auto &run : block.runs)
+                    if (!run.link.empty())
+                        runs.push_back(&run);
+            auto earlier = [](const Run *a, const Run *b) { return a->start < b->start; };
+            if (!std::is_sorted(runs.begin(), runs.end(), earlier))
+                std::stable_sort(runs.begin(), runs.end(), earlier);
+            snapshot = doc;
+        }
+        if (runs.empty())
+            return {};
+        auto it = std::lower_bound(runs.begin(), runs.end(), from,
+                                   [](const Run *r, uint32_t at) { return r->start < at; });
+        if (previous)
+            it = (it == runs.begin() ? runs.end() : it) - 1;
+        else if (it == runs.end())
+            it = runs.begin();
+        auto first = it, last = it;
+        while (first != runs.begin() && first[-1]->linkId == (*it)->linkId)
+            --first;
+        while (last + 1 != runs.end() && last[1]->linkId == (*it)->linkId)
+            ++last;
+        return {*first, *last};
+    }
+};
 struct DocumentOutline {
     std::weak_ptr<const Document> snapshot;
     std::vector<const Block *> headings, anchors;
     const std::vector<const Block *> &get(const std::shared_ptr<Document> &doc) {
-        if (snapshot.lock() != doc) {
+        if (!doc || snapshot.lock() != doc) {
             headings.clear();
             anchors.clear();
+            if (!doc) {
+                snapshot.reset();
+                return headings;
+            }
             visitBlocks(doc->blocks, [&](const Block &b) {
                 if (b.anchor)
                     anchors.push_back(&b);
-                if (b.kind == Kind::Heading)
+                if (b.kind == Kind::Heading && !b.continuation)
                     headings.push_back(&b);
                 return true;
             });
+            // Footer reordering and nested cells may change traversal order.
+            auto earlier = [](const Block *a, const Block *b) { return a->start < b->start; };
+            if (!std::is_sorted(headings.begin(), headings.end(), earlier))
+                std::stable_sort(headings.begin(), headings.end(), earlier);
             snapshot = doc;
         }
         return headings;

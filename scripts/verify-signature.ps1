@@ -61,6 +61,10 @@ $selfSigned = $signature.SignerCertificate.Subject -ceq $signature.SignerCertifi
 if ($result -ne 0 -and !($AllowSelfSigned -and $selfSigned -and $result -eq 0x800B0109L)) {
     throw ('Authenticode verification failed: 0x{0:X8}' -f $result)
 }
+# A locally trusted self-signed certificate can also return success from WinVerifyTrust.
+if ($selfSigned -and !$AllowSelfSigned) {
+    throw 'Self-signed certificates require -AllowSelfSigned.'
+}
 [pscustomobject]@{
     status = [string]$signature.Status
     trust = if ($selfSigned) { 'SelfSigned' } else { 'Trusted' }

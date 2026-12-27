@@ -20,6 +20,9 @@ $codeSigning = @($certificate.EnhancedKeyUsageList | Where-Object { $_.ObjectId 
 if (!$certificate.HasPrivateKey -or !$codeSigning -or $certificate.NotBefore -gt (Get-Date) -or $certificate.NotAfter -le (Get-Date)) {
     throw 'The selected CurrentUser certificate needs an accessible private key, Code Signing usage, and valid dates.'
 }
+if ($certificate.Subject -ceq $certificate.Issuer -and !$AllowSelfSigned) {
+    throw 'Self-signed certificates require -AllowSelfSigned.'
+}
 $compiler = Get-Command signtool.exe -ErrorAction SilentlyContinue
 $signTool = if ($compiler) { $compiler.Source }
 if (!$signTool) {

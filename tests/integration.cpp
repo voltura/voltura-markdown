@@ -563,6 +563,9 @@ int wmain(int argc, wchar_t **argv) {
                 "relative Markdown links decode spaces and separate fragments");
         require(markdownLinkPath(L"notes%23one.md", path) == temp / L"notes#one.md",
                 "escaped filename hash remains part of filename");
+        require(markdownLinkPath(L"notes.md?view=read#chapter", path) == temp / L"notes.md" &&
+                    markdownLinkPath(L"notes.md?from=https://example.com", path) == temp / L"notes.md",
+                "076 relative Markdown links with a query open the referenced file");
         require(markdownLinkPath(L"%5C%5Cserver%5Cshare%5Cfile.md", path).empty() &&
                     markdownLinkPath(L"evil%3Afile.md", path).empty(),
                 "encoded absolute and protocol links cannot become file launch paths");

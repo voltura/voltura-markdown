@@ -1,5 +1,26 @@
 # Performance and verification
 
+## Voltura Markdown 1.4.1 compared with 1.4.0 (2026-12-27)
+
+Other workloads ran on this Windows 11 PC during testing. The same x64 Release builds ran in alternating order on a private desktop at 225% scaling. The harness warmed each file and used the default Windows scheduler for six measured pairs per file. Each time and memory column shows its own median. The paired change compares neighboring launches before taking the median.
+
+| Input | First content, 1.4.0 | First content, 1.4.1 | Paired change | Peak working set, 1.4.0 | Peak working set, 1.4.1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 KiB | 80.86 ms | 76.58 ms | −4.26 ms | 56.62 MiB | 56.63 MiB |
+| 1 MiB | 94.31 ms | 77.80 ms | −15.98 ms | 65.46 MiB | 65.29 MiB |
+| 10 MiB | 358.83 ms | 427.15 ms | +85.11 ms | 151.17 MiB | 151.12 MiB |
+| 100 MiB | 3,051.51 ms | 2,908.40 ms | +132.65 ms | 1064.21 MiB | 1064.19 MiB |
+
+A separate 18-pair comparison on the same five cores (affinity mask `0x55400`) measured a median paired change of +2.41 ms for the 10 MiB file. A conservative 95% sign-test interval ran from −60.81 to +99.34 ms. With this much variation, these timings cannot establish a consistent change in opening speed.
+
+Both versions found 72,818 matches for `Voltura` in the 10 MiB file and navigated to the same next result. Median first-match paint was 5.94 / 4.82 ms (1.4.0 / 1.4.1), background counting took 39.74 / 55.77 ms and next-match paint took 5.04 / 5.62 ms. The harness checks that counting starts after the first match appears and that navigation reuses the index.
+
+Editing and scrolling were measured on the same five cores before the last parser optimization. In six pairs on the 1,048,576-unit UTF-16 draft, median character handling took 0.625 / 0.713 ms and deferred capture took 0.170 / 0.155 ms. In the 10,485,760-unit draft these measured 0.849 / 0.503 ms and 1.654 / 1.469 ms, respectively. Across three pairs on the showcase document, the median 95th-percentile paint time was 12.14 / 11.24 ms for ordinary scrolling and 14.70 / 11.60 ms with animations forced on.
+
+Before signing, the portable executable grew from 2,514,432 to 2,566,656 bytes (+2.1%) and Setup from 1,168,717 to 1,187,160 bytes (+1.6%). The [release notes on GitHub](https://github.com/voltura/voltura-markdown/releases/tag/v1.4.1) give the final signed sizes and hashes.
+
+The windowed and fullscreen checks passed at simulated scales from 100% to 300%. The installer lifecycle and a visual check of the welcome screen ran at 225%. The UI Automation tests used an external client. This run did not include a reboot, Windows 10, physical monitor changes or a listening test with Narrator.
+
 ## Voltura Markdown 1.4.0 compared with 1.3.9 (2026-12-21)
 
 The largest gains were in opening long documents and counting matches. The 100 MiB sample reached first content in approximately half the time, with 329 MiB less peak working set at that point. Small-file timings varied between runs.

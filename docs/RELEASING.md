@@ -53,7 +53,7 @@ $timestamp = Read-Host 'RFC 3161 timestamp URL'
 
 Explicit certificates require trusted verification unless `-AllowSelfSigned` is also supplied. Keep private keys and credentials outside the repository. The release manifest distinguishes self-signed, trusted, and unsigned assets. See [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool).
 
-Check signing configuration without changing a file:
+Check signing configuration without changing a file. Include `-AllowSelfSigned` for a self-signed certificate even if Windows reports its signature as valid.
 
 ```powershell
 .\scripts\sign.ps1 -Path .\dist\vmd.exe -CertificateThumbprint $thumbprint -TimestampUrl $timestamp -ValidateOnly

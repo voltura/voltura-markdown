@@ -4,6 +4,8 @@
 
 A fast, compact Markdown reader and editor for Windows 10/11 x64. One portable executable, a minimal interface, and light/dark themes. Open documents in reading mode and edit when you need to.
 
+[Version 1.4.1](docs/releases/1.4.1.md) fixes table edits that could change nearby text, preserves mixed line endings on save and improves keyboard navigation and screen reader support. See [all 100 fixes](docs/releases/1.4.1-fixes.md).
+
 ## Download
 
 Visit the [product website](https://markdown.voltura.se/) or open [Releases](https://github.com/voltura/voltura-markdown/releases) and choose an asset:
@@ -34,7 +36,7 @@ To update, close the reader and replace the portable executable, or run the newe
 - Formatted Markdown and selectable, read-only source.
 - Optional edit mode, new documents, live preview, validation warnings, Save, and Save As.
 - **Split** keeps Markdown and the preview together. Drag the dotted divider to resize the panes. Choose **Source**, **Preview** or **Read** to change views.
-- Filter headings with **Ctrl+Shift+O**. Return to your reading position with **Alt+Left** and follow keyboard-selected links with **F7**, then **Enter**.
+- Filter headings with **Ctrl+Shift+O**. Move between links with **F7** and **Shift+F7**, then press **Enter** to follow a link. Return to your previous reading position with **Alt+Left**.
 - Click a task in the preview to update its source. **Ctrl+Shift+D** shows source and selection statistics. **Ctrl+Shift+R** opens draft recovery.
 - Helpers for headings 1–6, bold/italic/underline, lists, tables, links, images/placeholders, and code blocks.
 - Find/Replace, a heading outline, smart list continuation, source/code highlighting, and table row/column editing.
@@ -55,7 +57,7 @@ The portable reader needs no companion DLLs, browser engine, .NET, or Visual C++
 ## Documentation
 
 - [User guide](docs/USER-GUIDE.md) · [Supported formats and limits](docs/COMPATIBILITY.md)
-- [Release notes](docs/releases/1.4.0.md) · [Changelog](CHANGELOG.md)
+- [Release notes](docs/releases/1.4.1.md) · [Changelog](CHANGELOG.md)
 - [Folder and document map](docs/REPOSITORY.md) · [Architecture](docs/ARCHITECTURE.md)
 - [Build and verify](docs/BUILDING.md) · [Code style](docs/CODE-STYLE.md) · [Performance](PERFORMANCE.md)
 - [Local releases and signing](docs/RELEASING.md) · [Product website](docs/PAGES.md)

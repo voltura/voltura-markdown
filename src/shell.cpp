@@ -339,9 +339,8 @@ bool openDefaultSettings() {
     return (INT_PTR)result > 32;
 }
 std::filesystem::path markdownLinkPath(std::wstring_view link, const std::filesystem::path &base) {
-    auto fragment = link.find(L'#');
-    std::wstring encoded(link.substr(0, fragment));
-    if (encoded.empty() || encoded.find(L'?') != encoded.npos)
+    std::wstring encoded(link.substr(0, link.find_first_of(L"?#")));
+    if (encoded.empty())
         return {};
     std::wstring decoded(encoded.size() + 1, 0);
     DWORD length = (DWORD)decoded.size();

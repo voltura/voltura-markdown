@@ -37,6 +37,80 @@ Range firstRange(Pattern &pattern, bool visible = false) {
     require(SUCCEEDED(ranges->GetElement(0, &result)) && result, "get first range");
     return result;
 }
+int failures = 0;
+void check(bool ok, const char *description) {
+    if (!ok) {
+        std::cerr << "Regression " << description << '\n';
+        ++failures;
+    }
+}
+void checkFormatting(const Range &doc) {
+    auto bold = match(doc, L"old");
+    check(SUCCEEDED(bold->ExpandToEnclosingUnit(TextUnit_Format)) && text(bold) == L"bold",
+          "059 expanding a format range stops at emphasis boundaries");
+    int moved = 0;
+    check(SUCCEEDED(bold->Move(TextUnit_Format, 1, &moved)) && moved == 1 &&
+              text(bold).starts_with(L" text."),
+          "059 moving by format reaches the next span on the same line");
+    auto mixed = match(doc, L"some bold text");
+    VARIANT value{};
+    check(SUCCEEDED(mixed->GetAttributeValue(UIA_IsItalicAttributeId, &value)) && value.vt == VT_BOOL &&
+              value.boolVal == VARIANT_FALSE,
+          "060 bold emphasis does not make an otherwise uniform italic attribute mixed");
+    VariantClear(&value);
+    check(SUCCEEDED(mixed->GetAttributeValue(UIA_FontWeightAttributeId, &value)) && value.vt == VT_UNKNOWN,
+          "060 a genuinely mixed property remains mixed");
+    VariantClear(&value);
+    auto paragraphs = match(doc, L"Paragraph 1 with sample text.");
+    auto next = match(doc, L"Paragraph 2 with sample text.");
+    require(SUCCEEDED(paragraphs->MoveEndpointByRange(TextPatternRangeEndpoint_End, next.Get(),
+                                                      TextPatternRangeEndpoint_End)),
+            "span two paragraphs");
+    check(SUCCEEDED(paragraphs->GetAttributeValue(UIA_FontWeightAttributeId, &value)) && value.vt == VT_I4 &&
+              value.lVal == FW_NORMAL,
+          "061 plain text across paragraph boundaries reports a uniform weight");
+    VariantClear(&value);
+    Range found;
+    value.vt = VT_I4;
+    value.lVal = FW_BOLD;
+    check(SUCCEEDED(mixed->FindAttribute(UIA_FontWeightAttributeId, value, TRUE, &found)) && found &&
+              text(found) == L"bold",
+          "062 attribute search can locate the formatting exposed by the reader");
+    VariantClear(&value);
+    auto nested = match(doc, L"Nested title");
+    check(SUCCEEDED(nested->GetAttributeValue(UIA_StyleIdAttributeId, &value)) && value.vt == VT_I4 &&
+              value.lVal == StyleId_Heading3,
+          "063 assistive technology detects a heading inside a table cell");
+    VariantClear(&value);
+}
+void checkLinks(HWND window, Pattern &pattern) {
+    auto next = [&] {
+        SendMessageW(window, WM_KEYDOWN, VK_F7, 0);
+        return text(firstRange(pattern));
+    };
+    SendMessageW(window, WM_KEYDOWN, VK_HOME, 0);
+    require(next() == L"jump", "first link");
+    auto label = next();
+    check(label == L"one two three", "065 F7 selects a whole formatted link in one step");
+    for (int i = 0; i < 6 && !label.starts_with(L"left"); ++i)
+        label = next();
+    check(label == L"left" && next() == L"right", "066 adjacent links to the same target remain distinct");
+    for (int i = 0; i < 6 && !label.starts_with(L"near"); ++i)
+        label = next();
+    require(label == L"near" && next().empty(), "focus an image link without alt text");
+    SendMessageW(window, WM_KEYDOWN, VK_RETURN, 0);
+    check(text(firstRange(pattern, true)).find(L"Final section") != std::wstring::npos,
+          "067 Enter activates a focused image link with no alt text");
+    SendMessageW(window, WM_KEYDOWN, VK_HOME, 0);
+    for (int i = 0; i < 10 && !next().empty(); ++i) {
+    }
+    check(next() == L"after", "067 F7 can leave an image link with no alt text");
+    SendMessageW(window, WM_KEYDOWN, VK_END, 0);
+    require(next() == L"Back to top", "last link");
+    SendMessageW(window, WM_KEYDOWN, VK_RETURN, 0);
+    check(text(firstRange(pattern, true)).starts_with(L"Heading"),
+          "087 an empty fragment navigates back to the start of the document");
+}
 void verify(HWND window) {
     HWND canvas = FindWindowExW(window, nullptr, L"VolturaMarkdownCanvas", nullptr);
     require(canvas != nullptr, "native canvas");
@@ -87,11 +161,16 @@ void verify(HWND window) {
     SendMessageW(window, WM_KEYDOWN, VK_RETURN, 0);
     require(text(firstRange(pattern, true)).find(L"Final section") != std::wstring::npos,
             "Enter follows link");
+    checkFormatting(doc);
+    checkLinks(window, pattern);
     SendMessageW(window, WM_COMMAND, 102, 0);
     BSTR old = nullptr;
     require(FAILED(doc->GetText(8, &old)), "invalidate stale range on source switch");
     Range raw;
     require(SUCCEEDED(pattern->get_DocumentRange(&raw)) && text(raw, 9) == L"# Heading", "raw source text");
+    auto solo = match(raw, L"Solo two");
+    check(SUCCEEDED(solo->ExpandToEnclosingUnit(TextUnit_Line)) && text(solo) == L"Solo two\r",
+          "064 source range navigation respects standalone carriage returns");
     SendMessageW(window, WM_COMMAND, 102, 0);
     SendMessageW(window, WM_COMMAND, 161, 0);
     auto panel = FindWindowExW(window, nullptr, L"VolturaMarkdownEditor", nullptr);
@@ -147,6 +226,7 @@ void verify(HWND window) {
             "clicking preview task edits underlying Markdown");
     SendMessageW(input, WM_UNDO, 0, 0);
     require(sourceText().find(L"[ ] Task") != std::wstring::npos, "task toggle is one undo step");
+    require(!failures, "reader regression checks");
     std::cout << "PASS: preview task click and undo\n";
     std::cout << "PASS: UI Automation text, selection, heading style, ranges, viewport, keyboard links and "
                  "source\n";

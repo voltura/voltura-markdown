@@ -12,6 +12,63 @@
 #include <utility>
 
 namespace vm {
+namespace {
+// Preserve list structure when giving ordinary list text a heading level.
+size_t listContent(std::wstring_view line, size_t start) {
+    size_t i = start;
+    for (;;) {
+        size_t marker = i;
+        while (i < line.size() && line[i] >= '0' && line[i] <= '9')
+            ++i;
+        if (i == line.size() || i - marker > 9 ||
+            (i == marker ? line[i] != '-' && line[i] != '*' && line[i] != '+'
+                         : line[i] != '.' && line[i] != ')'))
+            return marker;
+        if (++i == line.size() || (line[i] != ' ' && line[i] != '\t'))
+            return marker;
+        auto content = line.find_first_not_of(L" \t", i);
+        if (content == line.npos || content - i > 4)
+            return marker;
+        i = content;
+        if (line.substr(i, 3) == L"[ ]" || line.substr(i, 3) == L"[x]" || line.substr(i, 3) == L"[X]") {
+            if (i + 3 < line.size() && (line[i + 3] == ' ' || line[i + 3] == '\t')) {
+                auto body = line.find_first_not_of(L" \t", i + 3);
+                if (body != line.npos)
+                    return body;
+            }
+        }
+    }
+}
+void protectParagraph(std::wstring &line, size_t indent) {
+    auto content = std::wstring_view(line).substr(indent);
+    if (content.empty())
+        return;
+    size_t mark = 0;
+    while (mark < content.size() && content[mark] >= '0' && content[mark] <= '9')
+        ++mark;
+    if (mark > 9 || mark == content.size() ||
+        (mark ? content[mark] != '.' && content[mark] != ')'
+              : std::wstring_view(L"#>+-*_~`").find(content[0]) == content.npos))
+        return;
+    // Let the parser distinguish a rule from inline emphasis, and a fence
+    // from ordinary code spans. Escape only a newly exposed block marker.
+    bool block = false;
+    auto bytes = toUtf8(content);
+    MD_PARSER parser{};
+    parser.flags = MD_DIALECT_GITHUB;
+    parser.enter_block = [](MD_BLOCKTYPE type, void *, void *data) {
+        if (type != MD_BLOCK_DOC && type != MD_BLOCK_P)
+            *static_cast<bool *>(data) = true;
+        return 0;
+    };
+    parser.leave_block = [](MD_BLOCKTYPE, void *, void *) { return 0; };
+    parser.enter_span = parser.leave_span = [](MD_SPANTYPE, void *, void *) { return 0; };
+    parser.text = [](MD_TEXTTYPE, const char *, MD_SIZE, void *) { return 0; };
+    md_parse(bytes.data(), (MD_SIZE)bytes.size(), &parser, &block);
+    if (block)
+        line.insert(indent + mark, 1, L'\\');
+}
+} // namespace
 std::wstring markdownFileDestination(const std::filesystem::path &path) {
     std::wstring result;
     for (auto c : path.generic_wstring()) {
@@ -62,6 +119,27 @@ TextEdit insertMarkdown(std::wstring_view s, size_t start, size_t end, Insert ki
                 return;
             }
             result.selection = left + before.size();
+            if (selected.find(L'\n', left) < right) {
+                // Emphasis delimiters cannot span independent Markdown blocks.
+                for (size_t at = 0; at < selected.size();) {
+                    size_t endLine = std::min(selected.find(L'\n', at), selected.size());
+                    size_t begin = at, last = endLine;
+                    while (begin < last && iswspace(selected[begin]))
+                        ++begin;
+                    while (last > begin && iswspace(selected[last - 1]))
+                        --last;
+                    result.replacement.append(selected, at, begin - at);
+                    if (last > begin) {
+                        result.replacement += before;
+                        result.replacement.append(selected, begin, last - begin);
+                        result.selected = result.replacement.size() - result.selection;
+                        result.replacement += after;
+                    }
+                    at = std::min(endLine + 1, selected.size());
+                    result.replacement.append(selected, last, at - last);
+                }
+                return;
+            }
             result.selected = right - left;
             result.replacement = selected.substr(0, left) + before + selected.substr(left, right - left) +
                                  after + selected.substr(right);
@@ -115,7 +193,8 @@ TextEdit insertMarkdown(std::wstring_view s, size_t start, size_t end, Insert ki
     case Insert::Link:
     case Insert::Image: {
         std::wstring escapedLabel, escapedDestination;
-        auto title = label.empty() ? (selected.empty() ? L"text" : selected) : std::wstring(label);
+        auto title = label.empty() && kind == Insert::Link ? (selected.empty() ? L"text" : selected)
+                                                           : std::wstring(label);
         for (auto c : editText(title)) {
             if (c == L'\n') {
                 escapedLabel += L"&#10;";
@@ -188,25 +267,42 @@ TextEdit insertMarkdown(std::wstring_view s, size_t start, size_t end, Insert ki
         if (right == s.npos)
             right = s.size();
         std::vector<std::pair<size_t, size_t>> underlines;
+        std::vector<size_t> setextStarts;
+        std::unordered_map<size_t, size_t> atxMarkers;
         if (kind == Insert::Heading) {
             struct Headings {
                 std::string bytes;
-                std::vector<std::pair<size_t, size_t>> spans;
+                size_t earliest = 0, latest = 0;
+                struct Span {
+                    size_t begin, end;
+                    unsigned level;
+                };
+                std::vector<Span> spans;
                 std::exception_ptr error;
             } headings{toUtf8(s)};
+            auto prefixBytes = [&](size_t n) {
+                return n ? (size_t)WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)n, nullptr, 0, nullptr,
+                                                       nullptr)
+                         : 0;
+            };
+            // A selection may begin on the underline of a Setext heading.
+            if (result.start > 1)
+                headings.earliest = prefixBytes(s.rfind(L'\n', result.start - 2) + 1);
+            headings.latest = right == s.size() ? headings.bytes.size() : prefixBytes(right);
             MD_PARSER parser{};
             parser.flags = MD_DIALECT_GITHUB;
             parser.enter_block = [](MD_BLOCKTYPE type, void *detail, void *data) {
                 auto &state = *(Headings *)data;
                 if (type == MD_BLOCK_H) {
                     auto &heading = *(MD_BLOCK_H_DETAIL *)detail;
-                    if (heading.is_setext) {
-                        try {
-                            state.spans.emplace_back(heading.source_begin, heading.source_end);
-                        } catch (...) {
-                            state.error = std::current_exception();
-                            return 1;
-                        }
+                    if (heading.source_end < state.earliest || heading.source_begin > state.latest)
+                        return 0;
+                    try {
+                        state.spans.push_back({heading.source_begin, heading.source_end,
+                                               heading.is_setext ? 0u : heading.level});
+                    } catch (...) {
+                        state.error = std::current_exception();
+                        return 1;
                     }
                 }
                 return 0;
@@ -214,19 +310,39 @@ TextEdit insertMarkdown(std::wstring_view s, size_t start, size_t end, Insert ki
             parser.leave_block = [](MD_BLOCKTYPE, void *, void *) { return 0; };
             parser.enter_span = parser.leave_span = [](MD_SPANTYPE, void *, void *) { return 0; };
             parser.text = [](MD_TEXTTYPE, const char *, MD_SIZE, void *) { return 0; };
-            md_parse(headings.bytes.data(), (MD_SIZE)headings.bytes.size(), &parser, &headings);
+            auto parsed = md_parse(headings.bytes.data(), (MD_SIZE)headings.bytes.size(), &parser, &headings);
             if (headings.error)
                 std::rethrow_exception(headings.error);
-            std::sort(headings.spans.begin(), headings.spans.end());
+            if (parsed)
+                throw std::runtime_error("Could not locate headings in this document.");
+            std::sort(headings.spans.begin(), headings.spans.end(),
+                      [](auto &a, auto &b) { return a.begin < b.begin; });
             size_t byte = 0, units = 0;
             auto position = [&](size_t offset) {
-                units += fromUtf8(std::string_view(headings.bytes).substr(byte, offset - byte)).size();
+                if (offset > byte)
+                    units += MultiByteToWideChar(CP_UTF8, 0, headings.bytes.data() + byte,
+                                                 (int)(offset - byte), nullptr, 0);
                 byte = offset;
                 return units;
             };
-            for (auto [begin, last] : headings.spans) {
+            size_t skipped = 0;
+            for (auto [begin, last, level] : headings.spans) {
                 auto line = begin ? headings.bytes.rfind('\n', begin - 1) : std::string::npos;
                 auto headingStart = position(line == std::string::npos ? 0 : line + 1);
+                if (headingStart > right)
+                    break;
+                if (level) {
+                    if (headingStart >= result.start) {
+                        auto marker = begin;
+                        while (marker &&
+                               (headings.bytes[marker - 1] == ' ' || headings.bytes[marker - 1] == '\t'))
+                            --marker;
+                        if (marker >= level)
+                            atxMarkers.emplace(headingStart - skipped,
+                                               position(marker - level) - headingStart);
+                    }
+                    continue;
+                }
                 auto newline = headings.bytes.find('\n', last);
                 if (newline == std::string::npos)
                     continue;
@@ -236,6 +352,8 @@ TextEdit insertMarkdown(std::wstring_view s, size_t start, size_t end, Insert ki
                 if (headingStart <= right && underlineEnd >= result.start) {
                     result.start = std::min(result.start, headingStart);
                     right = std::max(right, underlineEnd);
+                    setextStarts.push_back(headingStart - skipped);
+                    skipped += underlineEnd - underlineStart;
                     underlines.emplace_back(underlineStart, underlineEnd);
                 }
             }
@@ -259,6 +377,23 @@ TextEdit insertMarkdown(std::wstring_view s, size_t start, size_t end, Insert ki
             if (next == lines.npos)
                 next = lines.size();
             auto line = lines.substr(at, next - at);
+            // Setext headings can span several source lines. ATX headings cannot.
+            if (first && kind == Insert::Heading) {
+                auto i = std::lower_bound(setextStarts.begin(), setextStarts.end(), result.start + at);
+                if (i != setextStarts.end() && *i == result.start + at) {
+                    size_t last = setextEnds[i - setextStarts.begin()];
+                    while (next < last) {
+                        auto begin = next + 1;
+                        next = std::min(last, lines.find(L'\n', begin));
+                        auto part = std::wstring_view(lines).substr(begin, next - begin);
+                        auto content = part.find_first_not_of(L" \t>");
+                        while (!line.empty() && (line.back() == L' ' || line.back() == L'\t'))
+                            line.pop_back();
+                        if (content != part.npos)
+                            line += L" " + std::wstring(part.substr(content));
+                    }
+                }
+            }
             std::wstring prefix;
             size_t indent = 0;
             bool removedHeading = false;
@@ -288,10 +423,15 @@ TextEdit insertMarkdown(std::wstring_view s, size_t start, size_t end, Insert ki
                         ++indent;
                     }
                 }
+                auto marker = atxMarkers.find(result.start + at);
+                if (marker != atxMarkers.end())
+                    indent = marker->second;
+                else if (first)
+                    indent = listContent(line, indent);
                 size_t n = indent;
                 while (n < line.size() && line[n] == L'#')
                     ++n;
-                if (n > indent && n - indent <= 6 &&
+                if (marker != atxMarkers.end() && n > indent && n - indent <= 6 &&
                     (n == line.size() || line[n] == L' ' || line[n] == L'\t')) {
                     removedHeading = true;
                     auto tail = line.find_last_not_of(L" \t");
@@ -310,8 +450,19 @@ TextEdit insertMarkdown(std::wstring_view s, size_t start, size_t end, Insert ki
                         ++n;
                     line.erase(indent, n - indent);
                 }
-                if (first)
+                if (first && ((at == 0 && next == lines.size()) ||
+                              line.find_first_not_of(L" \t", indent) != line.npos || removedHeading)) {
                     prefix = std::wstring(std::min(first, 6u), L'#') + L" ";
+                    // Hashes which were visible text would become the ATX closing delimiter.
+                    auto tail = line.find_last_not_of(L" \t");
+                    if (tail != line.npos && tail >= indent && line[tail] == L'#') {
+                        while (tail > indent && line[tail - 1] == L'#')
+                            --tail;
+                        if (tail == indent || line[tail - 1] == L' ' || line[tail - 1] == L'\t')
+                            line.insert(tail, 1, L'\\');
+                    }
+                } else if (!first && removedHeading)
+                    protectParagraph(line, indent);
             } else if (kind == Insert::Bullet)
                 prefix = L"- ";
             else if (kind == Insert::Numbered)
@@ -347,8 +498,13 @@ TextEdit insertMarkdown(std::wstring_view s, size_t start, size_t end, Insert ki
                     parser.enter_span = parser.leave_span = [](MD_SPANTYPE, void *, void *) { return 0; };
                     parser.text = [](MD_TEXTTYPE, const char *, MD_SIZE, void *) { return 0; };
                     md_parse(bytes.data(), (MD_SIZE)bytes.size(), &parser, &setext);
-                    if (setext)
-                        result.replacement += L"\n" + line.substr(0, indent);
+                    if (setext) {
+                        auto padding = line.substr(0, indent);
+                        for (auto &c : padding)
+                            if (c != L'>' && c != L'\t')
+                                c = L' ';
+                        result.replacement += L"\n" + padding;
+                    }
                 }
             }
             if (next == lines.size())
@@ -403,8 +559,41 @@ std::wstring restoreEndings(std::wstring_view text, std::wstring_view original) 
         }
         return out;
     }
-    // Preserve matched lines in mixed files, including repeated identical
-    // lines, in source order. The keys borrow the stable original text.
+    // Isolate the unchanged suffix before matching duplicate lines. A new
+    // line equal to one further down must not consume its original ending.
+    auto last = [](std::wstring_view value) {
+        size_t end = value.size();
+        if (end && value[end - 1] == L'\n')
+            --end;
+        if (end && value[end - 1] == L'\r')
+            --end;
+        auto start = end ? value.find_last_of(L"\r\n", end - 1) + 1 : 0;
+        return Line{value.substr(start, end - start), value.substr(end)};
+    };
+    auto before = original;
+    while (!text.empty() && !original.empty()) {
+        auto a = last(text), b = last(original);
+        if (a.text != b.text || a.ending.empty() != b.ending.empty())
+            break;
+        original.remove_suffix(b.text.size() + b.ending.size());
+        text.remove_suffix(a.text.size() + a.ending.size());
+    }
+    auto suffix = before.substr(original.size());
+    std::wstring out;
+    out.reserve(text.size() + endings.crlf + suffix.size());
+    auto breaks = [](LineEndings e) { return e.crlf + e.cr + e.lf; };
+    if (breaks(LineEndings(text)) == breaks(LineEndings(original))) {
+        // Edits within a line do not edit the line break itself.
+        while (!text.empty()) {
+            auto line = takeLine(text), old = takeLine(original);
+            out.append(line.text);
+            if (!line.ending.empty())
+                out.append(old.ending.empty() ? fallback : old.ending);
+        }
+        out.append(suffix);
+        return out;
+    }
+    // Match the remaining unchanged lines in source order.
     struct Match {
         size_t ordinal;
         std::wstring_view ending;
@@ -415,8 +604,6 @@ std::wstring restoreEndings(std::wstring_view text, std::wstring_view original) 
         auto line = takeLine(original);
         matches[line.text].push_back({ordinal++, line.ending});
     }
-    std::wstring out;
-    out.reserve(text.size() + endings.crlf);
     size_t cursor = 0;
     while (!text.empty()) {
         auto line = takeLine(text);
@@ -437,6 +624,7 @@ std::wstring restoreEndings(std::wstring_view text, std::wstring_view original) 
         }
         out += ending;
     }
+    out.append(suffix);
     return out;
 }
 // Serialize the final compare-and-replace across local editor windows. Use
@@ -545,7 +733,11 @@ SaveResult saveDraft(const std::filesystem::path &path, std::wstring_view text, 
         else if (!utf8 && encoding.starts_with(L"UTF-16")) {
             bool le = encoding == L"UTF-16 LE";
             bytes = le ? "\xff\xfe" : "\xfe\xff";
-            for (auto c : source) {
+            for (size_t i = 0; i < source.size(); ++i) {
+                auto c = source[i];
+                if ((IS_HIGH_SURROGATE(c) && (i + 1 == source.size() || !IS_LOW_SURROGATE(source[i + 1]))) ||
+                    (IS_LOW_SURROGATE(c) && (!i || !IS_HIGH_SURROGATE(source[i - 1]))))
+                    throw std::runtime_error("The draft contains an incomplete Unicode character.");
                 bytes += (char)(le ? c & 255 : c >> 8);
                 bytes += (char)(le ? c >> 8 : c & 255);
             }
@@ -562,7 +754,8 @@ SaveResult saveDraft(const std::filesystem::path &path, std::wstring_view text, 
                 return result;
             }
         } else {
-            if (!utf8 && original.bytes.starts_with("\xef\xbb\xbf"))
+            // A literal initial U+FEFF would otherwise be consumed as the signature on reload.
+            if ((!utf8 && original.bytes.starts_with("\xef\xbb\xbf")) || source.starts_with(L'\ufeff'))
                 bytes = "\xef\xbb\xbf";
             if (!source.empty()) {
                 auto count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, source.data(),

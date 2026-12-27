@@ -21,8 +21,12 @@ with tempfile.TemporaryDirectory() as folder:
     file.write_text(
         "# Heading\n\nA [jump](#last) and some **bold** text.\n\n- [ ] Task\n\n"
         + "~~~cpp\nfirst();\nsecond();\nthird();\n~~~\n\n"
+        + "[one **two** three](#last) [left](#last)[right](#last) [near](#last)\n\n"
+        + "[![](empty.png)](#last)\n\n[after](#last)\n\n"
+        + "<table><tr><td><h3>Nested title</h3></td></tr></table>\n\n"
+        + "Solo one\rSolo two\rSolo three\n\n"
         + "".join(f"Paragraph {i} with sample text.\n\n" for i in range(250))
-        + "## Last\n\nFinal section.\n",
+        + "## Last\n\nFinal section. [Back to top](#)\n",
         encoding="utf-8",
     )
     metrics = file.with_suffix(".jsonl")

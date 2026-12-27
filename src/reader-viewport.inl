@@ -81,25 +81,22 @@ void App::selectLink(bool previous) {
     if (blocks().empty() || !device())
         return;
     auto visible = visibleText();
-    auto begin = focusOnLink ? (previous ? anchor : caret) : (previous ? visible.second : visible.first);
-    auto index = blockAtPosition(blocks(), begin);
-    for (size_t n = 0; n <= blocks().size(); ++n) {
-        auto &runs = blocks()[index].runs;
-        for (size_t j = 0; j < runs.size(); ++j) {
-            auto &run = runs[previous ? runs.size() - 1 - j : j];
-            if (run.link.empty() || (!n && (previous ? run.start >= begin : run.start < begin)))
-                continue;
-            searchMatch = false;
-            anchor = run.start;
-            caret = run.start + run.length;
-            focusOnLink = true;
-            if (anchor < visible.first || caret > visible.second)
-                jump(anchor, true);
-            hoverLink(std::wstring(run.link));
-            invalidate();
-            return;
-        }
-        index = previous ? (index ? index - 1 : blocks().size() - 1) : (index + 1) % blocks().size();
+    bool focused = focusOnLink && linkIndex.snapshot.lock() == doc;
+    auto begin = focused ? (previous ? anchor : caret) : (previous ? visible.second : visible.first);
+    // Images with empty alt text have a position but occupy no text.
+    if (focused && !previous && anchor == caret)
+        ++begin;
+    auto [first, last] = linkIndex.find(doc, begin, previous);
+    if (first) {
+        searchMatch = false;
+        anchor = first->start;
+        caret = last->start + last->length;
+        focusOnLink = true;
+        if (anchor < visible.first || caret > visible.second)
+            jump(anchor, true);
+        hoverLink(std::wstring(first->link));
+        invalidate();
+        return;
     }
     notice = L"No links in this document.";
     invalidate();

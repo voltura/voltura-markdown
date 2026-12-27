@@ -261,7 +261,7 @@ static std::wstring imageKey(const std::wstring &url, const std::wstring &base) 
     auto key = imageUrl(url);
     if (isHttps(key))
         return key;
-    if (key.empty() || url.find(L"://") != url.npos || url.starts_with(L"data:"))
+    if (key.empty() || key.find(L"://") != key.npos || key.starts_with(L"data:"))
         return {};
     std::wstring decoded(key.size() + 1, L'\0');
     DWORD count = (DWORD)decoded.size();

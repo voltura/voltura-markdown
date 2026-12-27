@@ -320,6 +320,7 @@ struct App final : ReaderAccessibility {
     Blocks rawBlocks;
     ReadingHistory history;
     DocumentOutline outlineIndex;
+    DocumentLinks linkIndex;
     bool recordSearchOrigin = false;
     Heights heights;
     std::weak_ptr<const Document> layoutDocument;
@@ -2676,7 +2677,7 @@ struct App final : ReaderAccessibility {
             hwnd, L"Document outline", L"Go to", headings.size(),
             [&](size_t i) {
                 auto &b = *headings[i];
-                auto label = std::wstring_view(snapshot->text).substr(b.start, b.length);
+                auto label = snapshot->headingLabel(b);
                 return PickerItem{
                     label.empty() ? std::wstring_view(L"Untitled heading") : label, {}, b.level};
             },
@@ -3389,6 +3390,8 @@ struct App final : ReaderAccessibility {
         if (!r->reloadView)
             history = {};
         outlineIndex = {};
+        linkIndex = {};
+        focusOnLink = false;
         rawBlocks = std::move(r->rawBlocks);
         anchor = caret = 0;
         searchMatch = false;
@@ -4595,9 +4598,15 @@ In the **three-dot menu**:
             return;
         auto &b = doc->blocks[blockAtPosition(doc->blocks, position)];
         for (auto &r : b.runs) {
-            if (position < r.start || position >= r.start + r.length || r.link.empty())
+            if (position < r.start || position >= r.start + std::max(1u, r.length) || r.link.empty())
                 continue;
             if (r.link.starts_with(L"#")) {
+                if (r.link.size() == 1) {
+                    remember();
+                    jump(0);
+                    invalidate();
+                    return;
+                }
                 std::wstring id(r.link.substr(1));
                 std::wstring decoded(id.size() + 1, L'\0');
                 DWORD length = (DWORD)decoded.size();
@@ -4634,7 +4643,7 @@ In the **three-dot menu**:
             selectLink(shift);
             return;
         }
-        if (key == VK_RETURN && focusOnLink && !searching && anchor < caret) {
+        if (key == VK_RETURN && focusOnLink && !searching && linkIndex.snapshot.lock() == doc) {
             focusOnLink = false;
             activateLink(anchor);
             return;

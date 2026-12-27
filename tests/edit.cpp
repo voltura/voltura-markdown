@@ -11,6 +11,7 @@
 #include <thread>
 
 using namespace vm;
+void maintenanceRegressions(const std::filesystem::path &folder);
 void require(bool condition, const char *message) {
     if (!condition)
         throw std::runtime_error(message);
@@ -85,6 +86,7 @@ int main(int argc, char **argv) {
         std::filesystem::create_directory(folder);
         bugRegressions(folder);
         goalBugRegressions(folder);
+        maintenanceRegressions(folder);
         {
             unsigned failures = 0;
             auto check = [&](bool ok, const char *message) {

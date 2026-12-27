@@ -27,6 +27,8 @@ struct FenceState {
     wchar_t marker = 0;
     size_t length = 0;
     unsigned quotes = 0, indent = 0;
+    // Allocated only for list containers which precede a quotation.
+    std::vector<unsigned> beforeQuote;
     bool operator==(const FenceState &) const = default;
 };
 struct FencePoint {

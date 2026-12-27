@@ -1,5 +1,6 @@
 #include "editor-tools.h"
 #include "md4c.h"
+#include "search.h"
 #include <algorithm>
 #include <cwctype>
 #include <fstream>
@@ -18,6 +19,20 @@ std::wstring_view trim(std::wstring_view s) {
         s.remove_suffix(1);
     return s;
 }
+// Index of the first space or tab following a list marker.
+size_t markerEnd(std::wstring_view line, size_t at) {
+    auto start = at;
+    if (at < line.size() && (line[at] == L'-' || line[at] == L'+' || line[at] == L'*'))
+        ++at;
+    else {
+        while (at < line.size() && line[at] >= L'0' && line[at] <= L'9')
+            ++at;
+        if (at == start || at - start > 9 || at == line.size() || (line[at] != L'.' && line[at] != L')'))
+            return start;
+        ++at;
+    }
+    return at < line.size() && (line[at] == L' ' || line[at] == L'\t') ? at : start;
+}
 } // namespace
 std::optional<TextEdit> continueMarkdown(std::wstring_view line, size_t caret) {
     caret = std::min(caret, line.size());
@@ -25,8 +40,9 @@ std::optional<TextEdit> continueMarkdown(std::wstring_view line, size_t caret) {
     size_t p = 0;
     while (p < prefix.size() && (prefix[p] == ' ' || prefix[p] == '\t'))
         ++p;
-    size_t indent = p;
+    size_t indent = p, lastQuote = p;
     while (p < prefix.size() && prefix[p] == '>') {
+        lastQuote = p;
         ++p;
         while (p < prefix.size() && (prefix[p] == ' ' || prefix[p] == '\t'))
             ++p;
@@ -50,29 +66,34 @@ std::optional<TextEdit> continueMarkdown(std::wstring_view line, size_t caret) {
         }
     }
     std::wstring marker;
-    if (p + 1 < prefix.size() && (prefix[p] == '-' || prefix[p] == '+' || prefix[p] == '*') &&
-        (prefix[p + 1] == ' ' || prefix[p + 1] == '\t')) {
-        marker = std::wstring(prefix.substr(p, 2));
-        p += 2;
+    std::wstring continuation(prefix.substr(0, quote));
+    size_t markerStart = p;
+    for (;;) {
+        auto after = markerEnd(prefix, p);
+        if (after == p)
+            break;
+        markerStart = p;
+        p = after;
         while (p < prefix.size() && (prefix[p] == ' ' || prefix[p] == '\t'))
-            marker += prefix[p++];
-    } else {
-        size_t digits = p;
-        while (p < prefix.size() && prefix[p] >= '0' && prefix[p] <= '9')
             ++p;
-        if (p > digits && p - digits <= 9 && p + 1 < prefix.size() &&
-            (prefix[p] == '.' || prefix[p] == ')') && (prefix[p + 1] == ' ' || prefix[p + 1] == '\t')) {
-            auto number = std::stoul(std::wstring(prefix.substr(digits, p - digits)));
-            marker = std::to_wstring(std::min(number + 1, 999999999ul)) + prefix[p] + prefix[p + 1];
-            p += 2;
-            while (p < prefix.size() && (prefix[p] == ' ' || prefix[p] == '\t'))
-                marker += prefix[p++];
-        } else
-            p = quote;
+        if (markerEnd(prefix, p) != p) {
+            // Continue an inner list under the parent's content column.
+            for (size_t j = markerStart; j < p; ++j)
+                continuation += prefix[j] == L'\t' ? L'\t' : L' ';
+            continue;
+        }
+        if (after - markerStart == 1)
+            marker = prefix.substr(markerStart, p - markerStart);
+        else {
+            auto number = std::stoul(std::wstring(prefix.substr(markerStart, after - 1 - markerStart)));
+            marker = std::to_wstring(std::min(number + 1, 999999999ul));
+            marker += prefix.substr(after - 1, p - after + 1);
+        }
+        break;
     }
-    if (!marker.empty() && p + 3 < prefix.size() && prefix[p] == '[' &&
+    if (!marker.empty() && p + 3 <= prefix.size() && prefix[p] == '[' &&
         (prefix[p + 1] == ' ' || prefix[p + 1] == 'x' || prefix[p + 1] == 'X') && prefix[p + 2] == ']' &&
-        (prefix[p + 3] == ' ' || prefix[p + 3] == '\t')) {
+        (p + 3 == line.size() || line[p + 3] == ' ' || line[p + 3] == '\t')) {
         marker += L"[ ]";
         p += 3;
         while (p < prefix.size() && (prefix[p] == ' ' || prefix[p] == '\t'))
@@ -81,10 +102,10 @@ std::optional<TextEdit> continueMarkdown(std::wstring_view line, size_t caret) {
     if (marker.empty() && quote == indent && !indent)
         return {};
     if (p > indent && trim(prefix.substr(p)).empty() && caret == line.size()) {
-        auto remove = marker.empty() ? indent : quote;
+        auto remove = marker.empty() ? lastQuote : markerStart;
         return TextEdit{remove, caret - remove, L"", 0, 0};
     }
-    std::wstring next = L"\n" + std::wstring(prefix.substr(0, quote)) + marker;
+    std::wstring next = L"\n" + continuation + marker;
     return TextEdit{caret, 0, next, next.size(), 0};
 }
 TextEdit indentMarkdown(std::wstring_view s, size_t start, size_t end, bool outdent) {
@@ -118,277 +139,6 @@ TextEdit indentMarkdown(std::wstring_view s, size_t start, size_t end, bool outd
     edit.selected = edit.replacement.size();
     return edit;
 }
-std::optional<TextEdit> editTable(std::wstring_view s, size_t caret, TableAction action) {
-    caret = std::min(caret, s.size());
-    size_t start = caret ? s.rfind(L'\n', caret - 1) : s.npos;
-    start = start == s.npos ? 0 : start + 1;
-    FenceState fence;
-    for (size_t at = 0; at < start;) {
-        auto end = s.find(L'\n', at);
-        if (end == s.npos)
-            break;
-        fence = scanFenceLine(s.substr(at, end - at), fence);
-        at = end + 1;
-    }
-    auto lineAt = [&](size_t at) {
-        auto e = s.find(L'\n', at);
-        return s.substr(at, (e == s.npos ? s.size() : e) - at);
-    };
-    auto boundary = [&](std::wstring_view line) {
-        if (scanFenceLine(line, {}).marker)
-            return true;
-        auto leading = line.find_first_not_of(L" ");
-        if (leading == line.npos || leading > 3)
-            return false;
-        line.remove_prefix(leading);
-        auto hashes = line.find_first_not_of(L"#");
-        return hashes >= 1 && hashes <= 6 &&
-               (hashes == line.size() || line[hashes] == L' ' || line[hashes] == L'\t');
-    };
-    if (fence.marker && scanFenceLine(lineAt(start), fence).marker)
-        return {};
-    auto indentation = lineAt(start).find_first_not_of(L" ");
-    if (indentation >= 4 || lineAt(start).substr(indentation).starts_with(L"\t"))
-        return {};
-    auto tableLine = [&](std::wstring_view line) {
-        if (trim(line).empty() || boundary(line))
-            return false;
-        if (line.find('|') != line.npos)
-            return true;
-        // A table body may omit every separator: its first cell contains the
-        // line, and remaining cells are empty. Do not cross other block syntax.
-        auto bytes = "| A | B |\n| --- | --- |\n" + toUtf8(line);
-        MD_PARSER parser{};
-        parser.flags = MD_DIALECT_GITHUB;
-        parser.enter_block = [](MD_BLOCKTYPE type, void *, void *) {
-            return type != MD_BLOCK_DOC && type != MD_BLOCK_TABLE && type != MD_BLOCK_THEAD &&
-                           type != MD_BLOCK_TBODY && type != MD_BLOCK_TR && type != MD_BLOCK_TH &&
-                           type != MD_BLOCK_TD
-                       ? 1
-                       : 0;
-        };
-        parser.leave_block = [](MD_BLOCKTYPE, void *, void *) { return 0; };
-        parser.enter_span = parser.leave_span = [](MD_SPANTYPE, void *, void *) { return 0; };
-        parser.text = [](MD_TEXTTYPE, const char *, MD_SIZE, void *) { return 0; };
-        return md_parse(bytes.data(), (MD_SIZE)bytes.size(), &parser, nullptr) == 0;
-    };
-    if (!tableLine(lineAt(start)))
-        return {};
-    auto caretLine = start;
-    while (start) {
-        auto p = start > 1 ? s.rfind(L'\n', start - 2) : s.npos;
-        p = p == s.npos ? 0 : p + 1;
-        if (caretLine - p > 1024 * 1024)
-            return {};
-        if (!tableLine(lineAt(p)))
-            break;
-        start = p;
-    }
-    std::vector<std::vector<std::wstring>> rows;
-    std::vector<size_t> rowStarts;
-    size_t end = start, active = 0, column = 0;
-    while (end < s.size() && tableLine(lineAt(end))) {
-        if (end - start > 1024 * 1024 || rows.size() >= 10000 || lineAt(end).size() > 32768)
-            return {};
-        auto raw = lineAt(end), line = trim(raw);
-        std::vector<std::wstring> cells;
-        size_t rawOffset = (size_t)(line.data() - raw.data());
-        if (!line.empty() && line.front() == '|') {
-            line.remove_prefix(1);
-            ++rawOffset;
-        }
-        std::vector<size_t> pipes;
-        std::vector<std::pair<size_t, size_t>> protectedSpans;
-        if (line.find_first_of(L"<[") != line.npos) {
-            struct InlineSpans {
-                std::string bytes;
-                std::vector<std::pair<size_t, size_t>> spans;
-                std::exception_ptr error;
-                int add(const char *text, size_t size) {
-                    try {
-                        auto address = (uintptr_t)text, base = (uintptr_t)bytes.data();
-                        if (!size || address < base + 2 || address > base + bytes.size() ||
-                            size > base + bytes.size() - address)
-                            return 0;
-                        auto at = (size_t)(address - base);
-                        spans.emplace_back(at, at + size);
-                    } catch (...) {
-                        error = std::current_exception();
-                        return 1;
-                    }
-                    return 0;
-                }
-            } spans{"x " + toUtf8(line)};
-            MD_PARSER parser{};
-            // Force an inline context; table syntax is handled by the caller.
-            parser.flags = (MD_DIALECT_GITHUB & ~MD_FLAG_TABLES) | MD_FLAG_NOHTMLBLOCKS;
-            parser.enter_block = parser.leave_block = [](MD_BLOCKTYPE, void *, void *) { return 0; };
-            parser.leave_span = [](MD_SPANTYPE, void *, void *) { return 0; };
-            parser.enter_span = [](MD_SPANTYPE type, void *detail, void *data) {
-                auto &s = *(InlineSpans *)data;
-                const MD_ATTRIBUTE *destination = nullptr, *title = nullptr;
-                if (type == MD_SPAN_A) {
-                    destination = &((MD_SPAN_A_DETAIL *)detail)->href;
-                    title = &((MD_SPAN_A_DETAIL *)detail)->title;
-                } else if (type == MD_SPAN_IMG) {
-                    destination = &((MD_SPAN_IMG_DETAIL *)detail)->src;
-                    title = &((MD_SPAN_IMG_DETAIL *)detail)->title;
-                }
-                return destination ? s.add(destination->raw_text, destination->raw_size) ||
-                                         s.add(title->raw_text, title->raw_size)
-                                   : 0;
-            };
-            parser.text = [](MD_TEXTTYPE type, const char *text, MD_SIZE size, void *data) {
-                return type == MD_TEXT_HTML ? ((InlineSpans *)data)->add(text, size) : 0;
-            };
-            md_parse(spans.bytes.data(), (MD_SIZE)spans.bytes.size(), &parser, &spans);
-            if (spans.error)
-                std::rethrow_exception(spans.error);
-            // Link attributes arrive before their label's HTML; convert in source order.
-            std::sort(spans.spans.begin(), spans.spans.end());
-            size_t byte = 0, units = 0;
-            for (auto [spanStart, spanEnd] : spans.spans) {
-                if (spanStart < byte)
-                    continue;
-                units += fromUtf8(std::string_view(spans.bytes).substr(byte, spanStart - byte)).size();
-                auto length =
-                    fromUtf8(std::string_view(spans.bytes).substr(spanStart, spanEnd - spanStart)).size();
-                protectedSpans.emplace_back(units - 2, units - 2 + length);
-                units += length;
-                byte = spanEnd;
-            }
-        }
-        size_t code = 0;
-        size_t protectedSpan = 0;
-        for (size_t i = 0; i < line.size(); ++i) {
-            while (protectedSpan < protectedSpans.size() && protectedSpans[protectedSpan].second <= i)
-                ++protectedSpan;
-            if (protectedSpan < protectedSpans.size() && protectedSpans[protectedSpan].first == i) {
-                i = protectedSpans[protectedSpan].second - 1;
-                continue;
-            }
-            if (line[i] == '\\' && !code) {
-                ++i;
-                continue;
-            }
-            if (line[i] == '`') {
-                auto begin = i;
-                while (i + 1 < line.size() && line[i + 1] == '`')
-                    ++i;
-                auto run = i - begin + 1;
-                if (!code) {
-                    for (size_t q = i + 1; q < line.size(); ++q) {
-                        if (line[q] != '`')
-                            continue;
-                        auto closingBegin = q;
-                        while (q + 1 < line.size() && line[q + 1] == '`')
-                            ++q;
-                        if (q - closingBegin + 1 == run) {
-                            code = run;
-                            break;
-                        }
-                    }
-                } else if (code == run)
-                    code = 0;
-                continue;
-            }
-            if (line[i] == '|' && !code)
-                pipes.push_back(i);
-        }
-        size_t a = 0;
-        for (auto pipe : pipes) {
-            cells.emplace_back(trim(line.substr(a, pipe - a)));
-            a = pipe + 1;
-        }
-        if (a < line.size() || pipes.empty())
-            cells.emplace_back(trim(line.substr(a)));
-        if (caret >= end && caret <= end + lineAt(end).size()) {
-            active = rows.size();
-            column = 0;
-            for (auto pipe : pipes)
-                if (end + rawOffset + pipe < caret && pipe + 1 < line.size())
-                    ++column;
-        }
-        rowStarts.push_back(end);
-        rows.push_back(std::move(cells));
-        end += lineAt(end).size();
-        if (end < s.size())
-            ++end;
-        else
-            break;
-    }
-    if ((caret >= end && end < s.size()) || rows.size() < 2 || rows[0].empty())
-        return {};
-    auto delimiter = [&](const std::vector<std::wstring> &row) {
-        return std::all_of(row.begin(), row.end(), [&](const std::wstring &cell) {
-            auto t = trim(cell);
-            if (!t.empty() && t.front() == ':')
-                t.remove_prefix(1);
-            if (!t.empty() && t.back() == ':')
-                t.remove_suffix(1);
-            return !t.empty() && t.find_first_not_of('-') == t.npos;
-        });
-    };
-    size_t header = 0;
-    while (header + 1 < rows.size() &&
-           (rows[header].size() != rows[header + 1].size() || !delimiter(rows[header + 1])))
-        ++header;
-    if (header + 1 == rows.size() || active < header)
-        return {};
-    if (header) {
-        start = rowStarts[header];
-        active -= header;
-        rows.erase(rows.begin(), rows.begin() + header);
-    }
-    size_t cols = rows[0].size();
-    if (cols > 256 || rows.size() > 10000)
-        return {};
-    for (auto &row : rows) {
-        if (row.size() > cols)
-            return {};
-        row.resize(cols);
-    }
-    column = std::min(column, cols - 1);
-    switch (action) {
-    case TableAction::AddRow:
-        rows.insert(rows.begin() + std::max<size_t>(2, active + 1), std::vector<std::wstring>(cols, L"Cell"));
-        break;
-    case TableAction::DeleteRow:
-        if (active < 2)
-            return {};
-        rows.erase(rows.begin() + active);
-        break;
-    case TableAction::AddColumn:
-        if (cols == 256)
-            return {};
-        for (size_t i = 0; i < rows.size(); ++i)
-            rows[i].insert(rows[i].begin() + column + 1, i == 1 ? L"---" : L"Cell");
-        break;
-    case TableAction::DeleteColumn:
-        if (cols == 1)
-            return {};
-        for (auto &row : rows)
-            row.erase(row.begin() + column);
-        break;
-    default:
-        rows[1][column] = action == TableAction::Left     ? L":---"
-                          : action == TableAction::Center ? L":---:"
-                                                          : L"---:";
-    }
-    TextEdit edit{start, end - start};
-    auto headerLine = lineAt(start);
-    auto indent = headerLine.substr(0, headerLine.find_first_not_of(L" \t"));
-    for (auto &row : rows) {
-        edit.replacement += std::wstring(indent) + L"|";
-        for (auto &cell : row)
-            edit.replacement += L" " + cell + L" |";
-        edit.replacement += L'\n';
-    }
-    if (end == s.size() && !s.ends_with(L"\n"))
-        edit.replacement.pop_back();
-    edit.selection = std::min(caret - start, edit.replacement.size());
-    return edit;
-}
 FenceState scanFenceLine(std::wstring_view line, FenceState state) {
     // Container indentation uses four-column tab stops. Normalize only the
     // structural prefix; tabs in code or info strings need no copy.
@@ -407,13 +157,15 @@ FenceState scanFenceLine(std::wstring_view line, FenceState state) {
     }
     auto raw = line;
     unsigned quotes = 0, indent = 0;
+    std::vector<unsigned> beforeQuote;
     if (state.marker) {
         // Closing delimiters may shed only the containers of their opening delimiter.
         for (unsigned q = 0; q < state.quotes; ++q) {
             auto n = line.find_first_not_of(L" ");
             if (n == line.npos)
-                return state;
-            if (n > 3 || line[n] != '>')
+                return {};
+            auto minimum = q < state.beforeQuote.size() ? state.beforeQuote[q] : 0u;
+            if (n < minimum || n - minimum > 3 || line[n] != '>')
                 return scanFenceLine(raw, {});
             line.remove_prefix(n + 1);
             if (!line.empty() && line.front() == ' ')
@@ -433,39 +185,33 @@ FenceState scanFenceLine(std::wstring_view line, FenceState state) {
             if (n == line.npos)
                 return {};
             if (n > 3)
-                break;
-            if (line[n] != '>')
-                break;
+                return {};
+            if (line[n] != '>') {
+                auto tail = line.substr(n);
+                auto end = markerEnd(tail, 0);
+                if (!end)
+                    break;
+                auto content = tail.find_first_not_of(L" ", end);
+                if (content == tail.npos || content - end > 4)
+                    return {};
+                indent += (unsigned)(n + content);
+                line = tail.substr(content);
+                continue;
+            }
+            if (indent) {
+                beforeQuote.resize(quotes + 1);
+                beforeQuote[quotes] = indent;
+                indent = 0;
+            }
             ++quotes;
             line.remove_prefix(n + 1);
             if (!line.empty() && line.front() == ' ')
                 line.remove_prefix(1);
         }
-        auto n = line.find_first_not_of(L" ");
-        if (n == line.npos || n > 3)
-            return {};
-        line.remove_prefix(n);
-        size_t marker = 0;
-        if (line.size() > 2 && (line[0] == '-' || line[0] == '+' || line[0] == '*') && line[1] == ' ')
-            marker = 2;
-        else {
-            size_t digits = 0;
-            while (digits < line.size() && iswdigit(line[digits]))
-                ++digits;
-            if (digits && digits <= 9 && digits + 1 < line.size() &&
-                (line[digits] == '.' || line[digits] == ')') && line[digits + 1] == ' ')
-                marker = digits + 2;
-        }
-        if (marker) {
-            line.remove_prefix(marker);
-            indent = (unsigned)(n + marker);
-        }
     }
     auto leading = line.find_first_not_of(L" ");
     if (leading == line.npos || leading > 3)
         return state;
-    if (!state.marker && indent)
-        indent += (unsigned)leading;
     line.remove_prefix(leading);
     if (line.front() != '`' && line.front() != '~')
         return state;
@@ -477,7 +223,7 @@ FenceState scanFenceLine(std::wstring_view line, FenceState state) {
     if (!state.marker) {
         if (line.front() == '`' && line.substr(n).find('`') != line.npos)
             return {};
-        return {line.front(), n, quotes, indent};
+        return {line.front(), n, quotes, indent, std::move(beforeQuote)};
     }
     if (state.marker == line.front() && n >= state.length &&
         line.substr(n).find_first_not_of(L" \t\r") == line.npos)
@@ -511,16 +257,54 @@ std::vector<SyntaxSpan> syntaxSpans(std::wstring_view s, FenceState state, bool 
         if (e == s.npos)
             e = s.size();
         auto line = s.substr(at, e - at), t = trim(line);
-        auto next = partialFirstLine && !at ? state : scanFenceLine(line, state);
+        bool clipped = partialFirstLine && !at;
+        auto next = clipped ? state : scanFenceLine(line, state);
         bool code = state.marker != 0 && next.marker != 0;
         if (next != state) {
             spans.push_back({at, e - at, 1});
-        } else if (!code && (t.starts_with(L"#") || t.starts_with(L">") || t.starts_with(L"- ") ||
-                             t.starts_with(L"* ")))
-            spans.push_back({at, e - at, 1});
+        } else if (!code && !clipped && !t.empty()) {
+            size_t hashes = 0;
+            while (hashes < t.size() && t[hashes] == L'#')
+                ++hashes;
+            bool heading = hashes && hashes <= 6 &&
+                           (hashes == t.size() || t[hashes] == L' ' || t[hashes] == L'\t') &&
+                           line.find_first_not_of(L' ') <= 3 && line.front() != L'\t';
+            if (heading || t.starts_with(L">") || markerEnd(t, 0))
+                spans.push_back({at, e - at, 1});
+        }
         for (size_t p = at; p < e; ++p) {
-            if (s[p] == '"' || s[p] == '\'' || (!code && s[p] == '`')) {
-                auto q = s.find(s[p], p + 1);
+            if (!code && s[p] == L'\\' && p + 1 < e && s[p + 1] < 128 && iswpunct(s[p + 1])) {
+                ++p;
+            } else if (!code && s[p] == L'`') {
+                auto length = [&](size_t i) {
+                    size_t end = i + 1;
+                    while (end < e && s[end] == L'`')
+                        ++end;
+                    return end - i;
+                };
+                auto n = length(p);
+                size_t start = p;
+                p += n - 1;
+                for (auto q = p + 1; q < e;) {
+                    if (s[q] != L'`') {
+                        ++q;
+                        continue;
+                    }
+                    auto run = length(q);
+                    q += run;
+                    if (n == run) {
+                        spans.push_back({start, q - start, 2});
+                        p = q - 1;
+                        break;
+                    }
+                }
+            } else if (s[p] == '"' || s[p] == '\'') {
+                auto q = p + 1;
+                while (q < e && s[q] != s[p]) {
+                    if (s[q] == L'\\' && q + 1 < e)
+                        ++q;
+                    ++q;
+                }
                 if (q < e) {
                     spans.push_back({p, q - p + 1, 2});
                     p = q;
@@ -559,37 +343,25 @@ std::wstring replaceMatches(std::wstring_view source, std::wstring_view needle, 
                             bool matchCase, bool wholeWord, const std::atomic_bool &cancel) {
     if (needle.empty())
         return std::wstring(source);
-    std::wstring haystack(source), query(needle);
-    if (!matchCase) {
-        CharUpperBuffW(haystack.data(), (DWORD)haystack.size());
-        CharUpperBuffW(query.data(), (DWORD)query.size());
-    }
     std::wstring out;
     out.reserve(source.size());
     size_t at = 0;
-    auto word = [](wchar_t c) {
-        WORD type = 0, marks = 0;
-        GetStringTypeW(CT_CTYPE1, &c, 1, &type);
-        GetStringTypeW(CT_CTYPE3, &c, 1, &marks);
-        return (type & (C1_ALPHA | C1_DIGIT)) || (marks & (C3_NONSPACING | C3_VOWELMARK)) || c == '_';
+    auto append = [&](std::wstring_view part) {
+        if (out.size() + part.size() > 500000000)
+            throw std::runtime_error("The replacement would make this document too large.");
+        out += part;
     };
-    while (at < source.size()) {
+    for (size_t i = 0; i < source.size();) {
         if (cancel.load())
             return {};
-        auto found = haystack.find(query, at);
-        if (found == haystack.npos) {
-            out += source.substr(at);
-            break;
-        }
-        bool match =
-            !wholeWord || ((!found || !word(source[found - 1])) &&
-                           (found + query.size() == source.size() || !word(source[found + query.size()])));
-        out += source.substr(at, found - at);
-        out += match ? replacement : source.substr(found, 1);
-        at = found + (match ? query.size() : 1);
-        if (out.size() > 500000000)
-            throw std::runtime_error("The replacement would make this document too large.");
+        if (matchesAt(source, needle, i, {matchCase, wholeWord})) {
+            append(source.substr(at, i - at));
+            append(replacement);
+            at = i += needle.size();
+        } else
+            ++i;
     }
+    append(source.substr(at));
     return out;
 }
 std::wstring rebaseLocalLinks(std::wstring_view source, const std::filesystem::path &from,
@@ -832,7 +604,8 @@ std::wstring rebaseLocalLinks(std::wstring_view source, const std::filesystem::p
             }
             if (end == html.size())
                 break;
-            if (tag == "script" || tag == "style" || tag == "textarea" || tag == "title")
+            if (tag == "script" || tag == "style" || tag == "textarea" || tag == "title" || tag == "xmp" ||
+                tag == "iframe" || tag == "noembed" || tag == "noframes" || tag == "plaintext")
                 rawTag = tag;
             bool selected = false;
             for (size_t p = nameEnd; p < end;) {
@@ -861,7 +634,8 @@ std::wstring rebaseLocalLinks(std::wstring_view source, const std::filesystem::p
                 if (!wanted || selected)
                     continue;
                 selected = true;
-                auto value = entity(fromUtf8(html.substr(valueStart, valueEnd - valueStart)));
+                auto decodedValue = entity(fromUtf8(html.substr(valueStart, valueEnd - valueStart)));
+                auto value = std::wstring(trim(decodedValue));
                 std::wstring descriptor;
                 if (attribute == "srcset") {
                     auto trimmed = trim(value);
@@ -880,7 +654,10 @@ std::wstring rebaseLocalLinks(std::wstring_view source, const std::filesystem::p
                         continue;
                     std::wstring escaped;
                     for (auto c : *destination)
-                        escaped += c == '\'' ? L"%27" : c == '"' ? L"%22" : std::wstring(1, c);
+                        escaped += c == '\''                           ? L"%27"
+                                   : c == '"'                          ? L"%22"
+                                   : c == ',' && attribute == "srcset" ? L"%2C"
+                                                                       : std::wstring(1, c);
                     escaped += descriptor;
                     state.replacements[sourceStart] = {sourceEnd - sourceStart, toUtf8(escaped)};
                 }

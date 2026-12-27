@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(VolturaMarkdown VERSION 1.4.0 LANGUAGES C CXX RC)
+project(VolturaMarkdown VERSION 1.4.1 LANGUAGES C CXX RC)
 configure_file(assets/vmd-version.h.in generated/vmd-version.h @ONLY)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -34,6 +34,7 @@ set(EDITOR_SOURCES
     src/picker.cpp
     src/save-dialog.cpp
     src/editor-tools.cpp
+    src/table-edit.cpp
     src/html-export.cpp
     src/print.cpp
     src/images.cpp
@@ -94,7 +95,7 @@ add_executable(code_syntax_tests tests/code-syntax.cpp)
 target_compile_options(code_syntax_tests PRIVATE /utf-8 /EHsc)
 add_test(NAME code_syntax_tests COMMAND code_syntax_tests)
 add_test(NAME reader_tests COMMAND reader_tests)
-add_executable(edit_tests tests/edit.cpp ${EDITOR_SOURCES})
+add_executable(edit_tests tests/edit.cpp tests/maintenance.cpp ${EDITOR_SOURCES})
 target_link_libraries(edit_tests PRIVATE markdown_test dwrite shlwapi comctl32 comdlg32 dwmapi uxtheme user32 gdi32 ole32 windowscodecs shell32 winhttp uuid)
 target_compile_options(edit_tests PRIVATE /W4 /utf-8 /EHsc)
 find_package(Python3 COMPONENTS Interpreter QUIET)

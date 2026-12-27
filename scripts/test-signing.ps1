@@ -30,12 +30,18 @@ try {
 } catch {
     if ($_.Exception.Message -notlike '*0x80096010*') { throw }
 }
-if ($parameters.AllowSelfSigned) {
+if ($verified.trust -eq 'SelfSigned') {
+    try {
+        & (Join-Path $PSScriptRoot 'sign.ps1') -Path $Path -CertificateThumbprint $parameters.CertificateThumbprint -TimestampUrl $configuration.timestampUrl -ValidateOnly
+        throw 'Self-signed signing preflight succeeded without explicit permission.'
+    } catch {
+        if ($_.Exception.Message -ne 'Self-signed certificates require -AllowSelfSigned.') { throw }
+    }
     try {
         & (Join-Path $PSScriptRoot 'verify-signature.ps1') -Path $signed -CertificateThumbprint $parameters.CertificateThumbprint | Out-Null
         throw 'Self-signed certificate was accepted without explicit permission.'
     } catch {
-        if ($_.Exception.Message -notlike '*0x800B0109*') { throw }
+        if ($_.Exception.Message -notlike '*0x800B0109*' -and $_.Exception.Message -ne 'Self-signed certificates require -AllowSelfSigned.') { throw }
     }
 }
 try {

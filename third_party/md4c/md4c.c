@@ -4740,7 +4740,7 @@ md_analyze_link_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
 static int
 md_enter_leave_span_a(MD_CTX* ctx, int enter, MD_SPANTYPE type,
                       const CHAR* dest, SZ dest_size, int is_autolink,
-                      const CHAR* title, SZ title_size)
+                      const CHAR* title, SZ title_size, OFF source_begin)
 {
     MD_ATTRIBUTE_BUILD href_build = { 0 };
     MD_ATTRIBUTE_BUILD title_build = { 0 };
@@ -4755,6 +4755,7 @@ md_enter_leave_span_a(MD_CTX* ctx, int enter, MD_SPANTYPE type,
                     &det.href, &href_build));
     MD_CHECK(md_build_attribute(ctx, title, title_size, 0, &det.title, &title_build));
     det.is_autolink = is_autolink;
+    det.source_begin = source_begin;
     if(enter)
         MD_ENTER_SPAN(type, &det);
     else
@@ -5016,7 +5017,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                                 (opener->ch == '!' ? MD_SPAN_IMG : MD_SPAN_A),
                                 STR(dest_mark->beg), dest_mark->end - dest_mark->beg, false,
                                 md_mark_get_ptr(ctx, (int)(title_mark - ctx->marks)),
-								title_mark->prev));
+                                title_mark->prev, opener->beg));
 
                     /* link/image closer may span multiple lines. */
                     if(mark->ch == ']') {
@@ -5072,7 +5073,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
 
                     if(closer->flags & MD_MARK_VALIDPERMISSIVEAUTOLINK)
                         MD_CHECK(md_enter_leave_span_a(ctx, (mark->flags & MD_MARK_OPENER),
-                                    MD_SPAN_A, dest, dest_size, true, NULL, 0));
+                                    MD_SPAN_A, dest, dest_size, true, NULL, 0, opener->beg));
                     break;
                 }
 
@@ -5222,6 +5223,7 @@ md_process_table_row(MD_CTX* ctx, MD_BLOCKTYPE cell_type, OFF beg, OFF end,
                      const MD_ALIGN* align, int col_count)
 {
     MD_LINE line;
+    MD_BLOCK_TR_DETAIL row;
     OFF* cell_begs = NULL;
     int i, j, k, n;
     int ret = 0;
@@ -5258,14 +5260,18 @@ md_process_table_row(MD_CTX* ctx, MD_BLOCKTYPE cell_type, OFF beg, OFF end,
         cell_begs[j++] = end+1;
 
     /* Process cells. */
-    MD_ENTER_BLOCK(MD_BLOCK_TR, NULL);
+    row.source_begin = beg;
+    row.source_end = end;
+    row.bounds = cell_begs;
+    row.count = (j > 0 ? (MD_SIZE)(j - 1) : 0);
+    MD_ENTER_BLOCK(MD_BLOCK_TR, &row);
     for(i = 0; i < j-1 && i < col_count; i++)
         MD_CHECK(md_process_table_cell(ctx, cell_type, align[i], cell_begs[i], cell_begs[i+1]-1));
     /* Make sure we report enough table cells even if the current table contains
      * too few of them. */
     while(i < col_count)
         MD_CHECK(md_process_table_cell(ctx, cell_type, align[i++], 0, 0));
-    MD_LEAVE_BLOCK(MD_BLOCK_TR, NULL);
+    MD_LEAVE_BLOCK(MD_BLOCK_TR, &row);
 
 abort:
     free(cell_begs);
@@ -5325,6 +5331,7 @@ abort:
 #define MD_BLOCK_CONTAINER          (MD_BLOCK_CONTAINER_OPENER | MD_BLOCK_CONTAINER_CLOSER)
 #define MD_BLOCK_LOOSE_LIST         0x04
 #define MD_BLOCK_SETEXT_HEADER      0x08
+#define MD_BLOCK_FENCE_CLOSED       0x10
 
 struct MD_BLOCK_tag {
     MD_BLOCKTYPE type  :  8;
@@ -5462,6 +5469,9 @@ md_setup_fenced_code_detail(MD_CTX* ctx, const MD_BLOCK* block, MD_BLOCK_CODE_DE
     /* Skip the fence itself. */
     while(beg < ctx->size  &&  CH(beg) == fence_ch)
         beg++;
+    det->fence_offset = fence_line->beg;
+    det->fence_length = beg - fence_line->beg;
+    det->fence_closed = !!(block->flags & MD_BLOCK_FENCE_CLOSED);
     /* Trim initial spaces. */
     while(beg < ctx->size  &&  CH(beg) == _T(' '))
         beg++;
@@ -5490,6 +5500,7 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
 {
     union {
         MD_BLOCK_H_DETAIL header;
+        MD_BLOCK_P_DETAIL paragraph;
         MD_BLOCK_CODE_DETAIL code;
         MD_BLOCK_TABLE_DETAIL table;
         MD_BLOCK_BLANK_DETAIL blank;
@@ -5533,6 +5544,14 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
         is_in_tight_list = !ctx->containers[ctx->n_containers-1].is_loose;
 
     switch(block->type) {
+        case MD_BLOCK_HR:
+        case MD_BLOCK_P:
+            if(block->n_lines > 0) {
+                det.paragraph.source_begin = ((const MD_LINE*)(block + 1))[0].beg;
+                det.paragraph.source_end = ((const MD_LINE*)(block + 1))[block->n_lines - 1].end;
+            }
+            break;
+
         case MD_BLOCK_H:
             det.header.level = block->data;
             det.header.source_begin = ((const MD_LINE*)(block + 1))[0].beg;
@@ -5553,6 +5572,10 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
             det.table.col_count = block->data;
             det.table.head_row_count = 1;
             det.table.body_row_count = block->n_lines - 2;
+            det.table.source_begin = ((const MD_LINE*)(block + 1))[0].beg;
+            det.table.source_end = ((const MD_LINE*)(block + 1))[block->n_lines - 1].end;
+            det.table.delimiter_begin = ((const MD_LINE*)(block + 1))[1].beg;
+            det.table.delimiter_end = ((const MD_LINE*)(block + 1))[1].end;
             break;
 
         case MD_BLOCK_BLANK:
@@ -6687,8 +6710,10 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
 
             /* We are another MD_LINE_FENCEDCODE unless we are closing fence
              * which we transform into MD_LINE_BLANK. */
-            if(line->indent < ctx->code_indent_offset) {
+            if(n_parents == ctx->n_containers  &&  line->indent < ctx->code_indent_offset) {
                 if(md_is_closing_code_fence(ctx, CH(pivot_line->beg), off, &off)) {
+                    if(ctx->current_block != NULL)
+                        ctx->current_block->flags |= MD_BLOCK_FENCE_CLOSED;
                     line->type = MD_LINE_BLANK;
                     ctx->last_line_has_list_loosening_effect = false;
                     break;
@@ -6886,12 +6911,6 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
         }
 
-        /* Check whether we are table continuation. */
-        if(pivot_line->type == MD_LINE_TABLE  &&  n_parents == ctx->n_containers) {
-            line->type = MD_LINE_TABLE;
-            break;
-        }
-
         /* Check for ATX header. */
         if(line->indent < ctx->code_indent_offset  &&
                 off < ctx->size  &&  CH(off) == _T('#'))
@@ -6938,6 +6957,12 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
                 line->type = MD_LINE_HTML;
                 break;
             }
+        }
+
+        /* Voltura: block starts above take priority over a table body row. */
+        if(pivot_line->type == MD_LINE_TABLE  &&  n_parents == ctx->n_containers) {
+            line->type = MD_LINE_TABLE;
+            break;
         }
 
         /* Check for table underline. */

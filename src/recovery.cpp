@@ -10,19 +10,38 @@ bool validRecoveryUtf8(std::string_view bytes) {
     return bytes.empty() || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
                                                 (int)bytes.size(), nullptr, 0) > 0;
 }
+std::string recoveryUtf8(std::wstring_view value) {
+    if (value.empty())
+        return {};
+    auto encode = [&](char *buffer, int size) {
+        return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), (int)value.size(), buffer,
+                                   size, nullptr, nullptr);
+    };
+    int size = encode(nullptr, 0);
+    if (!size || value.find(L'\0') != value.npos)
+        throw std::runtime_error("Recovery cannot store a null or incomplete Unicode character.");
+    std::string result(size, 0);
+    if (encode(result.data(), size) != size)
+        throw std::runtime_error("Could not encode the complete recovery checkpoint.");
+    return result;
+}
 
 constexpr uint64_t maxBytes = 128 * 1024 * 1024;
 bool readHeader(std::ifstream &in, std::string &path, uint64_t &size) {
     // Limit malformed headers as well as payloads. Version one did not record
     // a body size and remains readable for upgrades from earlier releases.
     char line[32]{};
-    if (!in.getline(line, sizeof(line)))
+    auto headerLine = [&] {
+        return in.getline(line, sizeof(line)) && !in.eof() &&
+               (std::streamsize)strlen(line) + 1 == in.gcount();
+    };
+    if (!headerLine())
         return false;
     bool legacy = std::string_view(line) == "VMD-DRAFT-1";
     if (!legacy && std::string_view(line) != "VMD-DRAFT-2")
         return false;
     auto number = [&](uint64_t &value) {
-        if (!in.getline(line, sizeof(line)))
+        if (!headerLine())
             return false;
         auto end = line + strlen(line);
         auto result = std::from_chars(line, end, value);
@@ -62,7 +81,7 @@ void DraftRecovery::write(std::wstring_view text, const std::filesystem::path &o
         throw std::runtime_error(
             "Recovery is limited to 64 million UTF-16 characters. Save this large document explicitly.");
     std::filesystem::create_directories(snapshot.parent_path());
-    auto path = toUtf8(original.wstring()), body = toUtf8(text);
+    auto path = recoveryUtf8(original.wstring()), body = recoveryUtf8(text);
     if (path.size() + body.size() + 64 > maxBytes || path.size() > 131072)
         throw std::runtime_error(
             "Recovery snapshots are limited to 128 MiB. Save this large document explicitly.");
@@ -148,7 +167,7 @@ std::vector<DraftRecovery::Draft> DraftRecovery::list() {
             for (int i = 0; i < 3 && !validRecoveryUtf8(prefix); ++i)
                 prefix.pop_back();
         }
-        if (!validRecoveryUtf8(prefix))
+        if (!validRecoveryUtf8(prefix) || prefix.find('\0') != prefix.npos)
             continue;
         auto excerpt = fromUtf8(prefix);
         auto first = excerpt.find_first_not_of(L"\r\n\t ");

@@ -63,7 +63,150 @@ uint32_t character(std::wstring_view text, uint32_t at, bool forward) {
 bool separator(wchar_t c) {
     return iswspace(c) || c == L'\xA0';
 }
-uint32_t unitStart(std::wstring_view text, uint32_t at, TextUnit unit) {
+LONG blockStyle(const Block &b) {
+    if (b.kind == Kind::Heading)
+        return StyleId_Heading1 + std::clamp<int>(b.level, 1, 6) - 1;
+    if (b.quote)
+        return StyleId_Quote;
+    if (b.indent)
+        return b.ordered ? StyleId_NumberedList : StyleId_BulletedList;
+    return StyleId_Normal;
+}
+struct Property {
+    VARTYPE type = VT_EMPTY;
+    LONG number = 0;
+    std::wstring_view name;
+    bool operator==(const Property &) const = default;
+    bool matches(const VARIANT &item) const {
+        if (type != item.vt)
+            return false;
+        switch (type) {
+        case VT_BOOL:
+            return (item.boolVal != VARIANT_FALSE) == (number != 0);
+        case VT_I4:
+            return item.lVal == number;
+        case VT_BSTR:
+            return item.bstrVal && name == std::wstring_view(item.bstrVal, SysStringLen(item.bstrVal));
+        default:
+            return false;
+        }
+    }
+    HRESULT copyTo(VARIANT *out) const {
+        if (type == VT_BOOL)
+            return boolean(out, number != 0);
+        if (type == VT_I4)
+            return integer(out, number);
+        if (type == VT_BSTR)
+            return stringValue(out, name);
+        return reserved(out, false);
+    }
+};
+struct Format {
+    uint32_t first, last;
+    const Block *block;
+    unsigned flags;
+    bool link = false;
+    bool table = false;
+    Property get(TEXTATTRIBUTEID attribute) const {
+        auto &b = *block;
+        if (attribute == UIA_StyleIdAttributeId)
+            return {VT_I4, blockStyle(b)};
+        if (attribute == UIA_FontWeightAttributeId)
+            return {VT_I4, flags & Bold ? FW_BOLD : FW_NORMAL};
+        if (attribute == UIA_IsItalicAttributeId)
+            return {VT_BOOL, (flags & Italic) != 0};
+        if (attribute == UIA_UnderlineStyleAttributeId)
+            return {VT_I4, link || (flags & Underline) ? TextDecorationLineStyle_Single
+                                                       : TextDecorationLineStyle_None};
+        if (attribute == UIA_StyleNameAttributeId)
+            return {VT_BSTR, 0,
+                    link                                     ? L"Hyperlink"
+                    : b.kind == Kind::Image                  ? L"Image"
+                    : b.kind == Kind::Code || (flags & Mono) ? L"Code"
+                    : b.kind == Kind::Heading                ? L"Heading"
+                    : b.quote                                ? L"Quote"
+                    : b.indent                               ? L"List"
+                    : table                                  ? L"Table"
+                                                             : L"Normal"};
+        return {};
+    }
+};
+// Locate a single interval in logical text order. Long table rows may be
+// interleaved in layout order, and cells can contain independent block styles.
+Format formatAt(const AccessibleFrame &frame, uint32_t at) {
+    auto limit = (uint32_t)frame.text.size();
+    if (at && at == limit)
+        --at;
+    const Blocks *blocks = frame.blocks;
+    Format result{0, limit, nullptr, 0};
+    for (;;) {
+        auto index = blockAtPosition(*blocks, at);
+        const auto &b = (*blocks)[index];
+        result.block = &b;
+        result.first = std::max(result.first, b.start);
+        if (b.kind != Kind::Table) {
+            if (index + 1 < blocks->size())
+                result.last = std::min(result.last, (*blocks)[index + 1].start);
+            break;
+        }
+        result.table = true;
+        const Blocks *children = nullptr;
+        bool inCell = false;
+        result.last = std::min(result.last, b.start + b.length + 1);
+        for (auto &cell : b.cells) {
+            if (cell.start > at)
+                result.last = std::min(result.last, cell.start);
+            else if (cell.start + cell.length <= at)
+                result.first = std::max(result.first, cell.start + cell.length);
+            else {
+                result.first = std::max(result.first, cell.start);
+                result.last = std::min(result.last, cell.start + cell.length);
+                if (cell.header)
+                    result.flags |= Bold;
+                inCell = true;
+                children = cell.content.get();
+                break;
+            }
+        }
+        if (b.table && b.table->captions && !b.table->captions->empty()) {
+            auto &captions = *b.table->captions;
+            if (at >= captions.front().start && at < captions.back().start + captions.back().length)
+                children = &captions;
+        }
+        if (!inCell && !children) {
+            // A separator between interleaved cells has no style interval
+            // of its own. Visit the adjacent character in logical order.
+            result.first = at;
+            result.last = at + 1;
+        }
+        if (!children || children->empty())
+            break;
+        blocks = children;
+    }
+    auto &b = *result.block;
+    if (b.kind == Kind::Heading || b.header)
+        result.flags |= Bold;
+    auto run = std::upper_bound(b.runs.begin(), b.runs.end(), at,
+                                [](uint32_t pos, const Run &r) { return pos < r.start; });
+    if (run != b.runs.end())
+        result.last = std::min(result.last, run->start);
+    if (run != b.runs.begin()) {
+        --run;
+        auto end = run->start + run->length;
+        if (at < end) {
+            result.first = std::max(result.first, run->start);
+            result.last = std::min(result.last, end);
+            result.flags |= run->style;
+            result.link = !run->link.empty();
+        } else
+            result.first = std::max(result.first, end);
+    }
+    result.first = std::min(result.first, at);
+    result.last = std::min(limit, std::max(result.last, at + 1));
+    return result;
+}
+uint32_t unitStart(const AccessibleFrame &frame, uint32_t at, TextUnit unit) {
+    auto text = frame.text;
     if (unit == TextUnit_Character)
         return at;
     if (unit == TextUnit_Word) {
@@ -74,16 +217,21 @@ uint32_t unitStart(std::wstring_view text, uint32_t at, TextUnit unit) {
         return at;
     }
     if (unit <= TextUnit_Paragraph) {
-        auto pos = at ? text.rfind(L'\n', at - 1) : text.npos;
+        if (unit == TextUnit_Format && !frame.blocks->empty())
+            return formatAt(frame, at).first;
+        if (at && at < text.size() && text[at] == L'\n' && text[at - 1] == L'\r')
+            --at;
+        auto pos = at ? text.find_last_of(L"\r\n", at - 1) : text.npos;
         return pos == text.npos ? 0 : (uint32_t)pos + 1;
     }
     return 0;
 }
-uint32_t step(std::wstring_view text, uint32_t at, TextUnit unit, bool forward) {
+uint32_t step(const AccessibleFrame &frame, uint32_t at, TextUnit unit, bool forward) {
+    auto text = frame.text;
     if (unit == TextUnit_Character)
         return character(text, at, forward);
     if (!forward)
-        return at ? unitStart(text, at - 1, unit) : 0;
+        return at ? unitStart(frame, at - 1, unit) : 0;
     if (unit == TextUnit_Word) {
         while (at < text.size() && !separator(text[at]))
             ++at;
@@ -92,31 +240,25 @@ uint32_t step(std::wstring_view text, uint32_t at, TextUnit unit, bool forward) 
         return at;
     }
     if (unit <= TextUnit_Paragraph) {
-        auto pos = text.find(L'\n', at);
+        if (unit == TextUnit_Format && !frame.blocks->empty())
+            return formatAt(frame, at).last;
+        auto pos = text.find_first_of(L"\r\n", at);
         if (pos != text.npos)
-            return (uint32_t)pos + 1;
+            return (uint32_t)pos + 1 +
+                   (text[pos] == L'\r' && pos + 1 < text.size() && text[pos + 1] == L'\n');
     }
     return (uint32_t)text.size();
 }
-int advanceBy(std::wstring_view text, uint32_t &pos, TextUnit unit, int count, bool allowEnd) {
+int advanceBy(const AccessibleFrame &frame, uint32_t &pos, TextUnit unit, int count, bool allowEnd) {
     int moved = 0;
     while (moved != count) {
-        auto next = step(text, pos, unit, count > 0);
-        if (pos == next || (!allowEnd && next == text.size()))
+        auto next = step(frame, pos, unit, count > 0);
+        if (pos == next || (!allowEnd && next == frame.text.size()))
             break;
         pos = next;
         moved += count > 0 ? 1 : -1;
     }
     return moved;
-}
-LONG blockStyle(const Block &b) {
-    if (b.kind == Kind::Heading)
-        return StyleId_Heading1 + std::clamp<int>(b.level, 1, 6) - 1;
-    if (b.quote)
-        return StyleId_Quote;
-    if (b.indent)
-        return b.ordered ? StyleId_NumberedList : StyleId_BulletedList;
-    return StyleId_Normal;
 }
 } // namespace
 
@@ -291,8 +433,8 @@ class TextRange final : public RuntimeClass<Flags, ITextRangeProvider, NativeRan
         auto pos = start;
         if (pos == frame.text.size())
             pos = character(frame.text, pos, false);
-        start = unitStart(frame.text, pos, unit);
-        end = step(frame.text, start, unit, true);
+        start = unitStart(frame, pos, unit);
+        end = step(frame, start, unit, true);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE FindAttribute(TEXTATTRIBUTEID attribute, VARIANT item, BOOL backward,
@@ -301,19 +443,28 @@ class TextRange final : public RuntimeClass<Flags, ITextRangeProvider, NativeRan
         AccessibleFrame frame;
         if (!current(frame))
             return UIA_E_ELEMENTNOTAVAILABLE;
-        if (attribute == UIA_IsReadOnlyAttributeId && item.vt == VT_BOOL && item.boolVal)
-            return Clone(out);
-        if (attribute != UIA_StyleIdAttributeId || item.vt != VT_I4 || frame.blocks->empty() || start == end)
+        if (attribute == UIA_IsReadOnlyAttributeId || attribute == UIA_IsHiddenAttributeId)
+            return item.vt == VT_BOOL &&
+                           (item.boolVal != VARIANT_FALSE) == (attribute == UIA_IsReadOnlyAttributeId)
+                       ? Clone(out)
+                       : S_OK;
+        if (frame.blocks->empty() || start == end)
             return S_OK;
-        auto &blocks = *frame.blocks;
-        auto first = blockAtPosition(blocks, start), last = blockAtPosition(blocks, end - 1);
-        for (size_t i = 0; i <= last - first; ++i) {
-            auto &b = blocks[backward ? last - i : first + i];
-            auto left = std::max(start, b.start), right = std::min(end, b.start + b.length);
-            if (left < right && blockStyle(b) == item.lVal)
-                return make(root.Get(), frame, left, right, out);
+        uint32_t first = end, last = start;
+        for (auto pos = backward ? end : start; backward ? pos > start : pos < end;) {
+            auto format = formatAt(frame, backward ? pos - 1 : pos);
+            auto property = format.get(attribute);
+            if (property.type == VT_EMPTY)
+                return S_OK;
+            if (property.matches(item)) {
+                first = std::min(first, format.first);
+                last = std::max(last, format.last);
+            } else if (first < last)
+                break;
+            pos = backward ? format.first : format.last;
         }
-        return S_OK;
+        return first < last ? make(root.Get(), frame, std::max(first, start), std::min(last, end), out)
+                            : S_OK;
     }
     HRESULT STDMETHODCALLTYPE FindText(BSTR query, BOOL backward, BOOL ignoreCase,
                                        ITextRangeProvider **out) override {
@@ -340,48 +491,16 @@ class TextRange final : public RuntimeClass<Flags, ITextRangeProvider, NativeRan
             return boolean(out, false);
         if (frame.blocks->empty())
             return reserved(out, false);
-        auto &blocks = *frame.blocks;
-        auto first = blockAtPosition(blocks, start);
-        auto &b = blocks[first];
-        if (attribute == UIA_StyleIdAttributeId) {
-            LONG style = blockStyle(b);
-            for (auto i = first + 1; i < blocks.size() && blocks[i].start < end; ++i)
-                if (blockStyle(blocks[i]) != style)
-                    return reserved(out, true);
-            return integer(out, style);
-        }
-        if (attribute != UIA_StyleNameAttributeId && attribute != UIA_FontWeightAttributeId &&
-            attribute != UIA_IsItalicAttributeId && attribute != UIA_UnderlineStyleAttributeId)
+        auto format = formatAt(frame, start);
+        auto property = format.get(attribute);
+        if (property.type == VT_EMPTY)
             return reserved(out, false);
-        if (first + 1 < blocks.size() && end > blocks[first + 1].start)
-            return reserved(out, true);
-        unsigned style = b.kind == Kind::Heading ? Bold : 0;
-        bool link = false;
-        for (auto &run : b.runs) {
-            if (run.start + run.length <= start)
-                continue;
-            if (run.start > start && run.start >= end)
-                break;
-            if (run.start > start || run.start + run.length < end)
+        while (format.last < end) {
+            format = formatAt(frame, format.last);
+            if (format.get(attribute) != property)
                 return reserved(out, true);
-            style |= run.style;
-            link = !run.link.empty();
         }
-        if (attribute == UIA_FontWeightAttributeId)
-            return integer(out, style & Bold ? FW_BOLD : FW_NORMAL);
-        if (attribute == UIA_IsItalicAttributeId)
-            return boolean(out, (style & Italic) != 0);
-        if (attribute == UIA_UnderlineStyleAttributeId)
-            return integer(out, link || (style & Underline) ? TextDecorationLineStyle_Single
-                                                            : TextDecorationLineStyle_None);
-        return stringValue(out, link                                     ? L"Hyperlink"
-                                : b.kind == Kind::Image                  ? L"Image"
-                                : b.kind == Kind::Table                  ? L"Table"
-                                : b.kind == Kind::Code || (style & Mono) ? L"Code"
-                                : b.kind == Kind::Heading                ? L"Heading"
-                                : b.quote                                ? L"Quote"
-                                : b.indent                               ? L"List"
-                                                                         : L"Normal");
+        return property.copyTo(out);
     }
     HRESULT STDMETHODCALLTYPE GetBoundingRectangles(SAFEARRAY **out) override try {
         *out = nullptr;
@@ -434,9 +553,9 @@ class TextRange final : public RuntimeClass<Flags, ITextRangeProvider, NativeRan
             return S_OK;
         bool empty = start == end;
         if (!empty)
-            start = unitStart(frame.text, start, unit);
-        *out = advanceBy(frame.text, start, unit, count, empty);
-        end = empty ? start : step(frame.text, start, unit, true);
+            start = unitStart(frame, start, unit);
+        *out = advanceBy(frame, start, unit, count, empty);
+        end = empty ? start : step(frame, start, unit, true);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE MoveEndpointByUnit(TextPatternRangeEndpoint which, TextUnit unit, int count,
@@ -445,7 +564,7 @@ class TextRange final : public RuntimeClass<Flags, ITextRangeProvider, NativeRan
         if (!current(frame))
             return UIA_E_ELEMENTNOTAVAILABLE;
         auto pos = at(which);
-        *out = advanceBy(frame.text, pos, unit, count, true);
+        *out = advanceBy(frame, pos, unit, count, true);
         set(which, pos);
         return S_OK;
     }

@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <windows.h>
@@ -26,6 +27,8 @@ enum Style : unsigned {
 struct Run {
     uint32_t start = 0, length = 0;
     unsigned style = 0;
+    // Consecutive links may have the same URL. One link may span several styles.
+    uint32_t linkId = 0;
     // Refers to Document::strings. The document owns its blocks and link text.
     std::wstring_view link;
 };
@@ -179,6 +182,14 @@ struct Document {
     }
     // Node addresses survive both rehashing and moving the document.
     std::unordered_set<std::wstring> strings;
+    // Only headings whose visible label differs from the first layout block.
+    std::unordered_map<uint32_t, std::wstring> headingLabels;
+    std::wstring_view headingLabel(const Block &b) const {
+        auto label = headingLabels.find(b.start);
+        if (label != headingLabels.end())
+            return label->second;
+        return std::wstring_view(text).substr(b.start, b.length);
+    }
     Blocks blocks;
     // Optional UTF-16 source anchors, collected only for editable previews.
     std::vector<uint32_t> sourceStarts;

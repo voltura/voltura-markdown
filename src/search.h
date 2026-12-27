@@ -1,4 +1,5 @@
 #pragma once
+#include "word-character.h"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -11,11 +12,8 @@ namespace vm {
 struct SearchOptions {
     bool matchCase = false, wholeWord = false;
 };
-inline bool searchWordCharacter(wchar_t c) {
-    WORD type = 0, marks = 0;
-    GetStringTypeW(CT_CTYPE1, &c, 1, &type);
-    GetStringTypeW(CT_CTYPE3, &c, 1, &marks);
-    return (type & (C1_ALPHA | C1_DIGIT)) || (marks & (C3_NONSPACING | C3_VOWELMARK)) || c == '_';
+inline bool searchWordCharacter(std::wstring_view text, size_t i) {
+    return text[i] == L'_' || wordPart(text, i) != WordPart::Other;
 }
 struct MatchCount {
     uint64_t total = 0, beforeStart = 0;
@@ -30,7 +28,7 @@ struct MatchIndex {
     uint32_t totalLines = 1;
     uint32_t length = 0;
     MatchCount count;
-    uint32_t sampleStride = 1;
+    uint32_t sampleStride = 1, lastHit = 0;
 
     // Jump from an existing result without launching a new scan. Each dense
     // sample is the first hit after the previous sample's coverage ends, so
@@ -108,13 +106,15 @@ struct MatchIndex {
             return;
         // On very long sparse documents skip by position rather than by hit
         // count, so isolated results between dense clusters remain visible.
-        auto step = offsets.size() > markerLimit ? offsets.back() / markerLimit : 0;
-        for (auto it = offsets.begin(); it != offsets.end();) {
+        auto step = (lastHit - offsets.front() + markerLimit - 2) / (markerLimit - 1);
+        for (auto it = offsets.begin(); it != offsets.end() && *it < lastHit;) {
             auto at = *it++;
             visit(at);
-            if (step && it != offsets.end() && *it < at + step)
+            if (offsets.size() + (lastHit != offsets.back()) >= markerLimit && it != offsets.end() &&
+                *it < at + step)
                 it = std::lower_bound(it, offsets.end(), at + step);
         }
+        visit(lastHit);
     }
 };
 inline bool matchesAt(std::wstring_view text, std::wstring_view query, size_t at,
@@ -131,8 +131,8 @@ inline bool matchesAt(std::wstring_view text, std::wstring_view query, size_t at
             CompareStringOrdinal(text.data() + at, (int)query.size(), query.data(), (int)query.size(),
                                  !options.matchCase) == CSTR_EQUAL) &&
            (!options.wholeWord ||
-            ((!at || !searchWordCharacter(text[at - 1])) &&
-             (at + query.size() == text.size() || !searchWordCharacter(text[at + query.size()]))));
+            ((!at || !searchWordCharacter(text, at - 1)) &&
+             (at + query.size() == text.size() || !searchWordCharacter(text, at + query.size()))));
 }
 inline int findMatch(std::wstring_view text, std::wstring_view query, size_t start, bool backwards,
                      const std::atomic_bool &cancel, SearchOptions options = {}) {
@@ -160,6 +160,7 @@ inline MatchIndex indexMatches(std::wstring_view text, std::wstring_view query,
         return result;
     const auto denseAt = std::clamp<size_t>(text.size() / 32, 65536, 1024 * 1024);
     const auto step = result.sampleStride = (uint32_t)(text.size() / MatchIndex::markerLimit + 1);
+    uint32_t lineStride = 1, lastLine = 0;
     auto remember = [&](uint32_t at) {
         result.bits[at / 64] |= uint64_t(1) << (at % 64);
         if (result.offsets.empty() || at - result.offsets.back() >= step)
@@ -183,14 +184,27 @@ inline MatchIndex indexMatches(std::wstring_view text, std::wstring_view query,
                 result.offsets.push_back((uint32_t)i);
             else
                 remember((uint32_t)i);
-            auto line = result.totalLines - 1;
-            if (result.lines.empty() ||
-                line - result.lines.back() >= (result.lines.size() < MatchIndex::markerLimit ? 1u : step))
-                result.lines.push_back(line);
+            result.lastHit = (uint32_t)i;
+            lastLine = result.totalLines - 1;
+            // Keep the editor's samples in line units. Byte/character spacing
+            // would suppress whole screens of hits following a very long line.
+            auto &lines = result.lines;
+            while (lines.size() == MatchIndex::markerLimit - 1 && lastLine - lines.back() >= lineStride) {
+                lineStride *= 2;
+                size_t used = 1;
+                for (auto line : lines)
+                    if (line - lines[used - 1] >= lineStride)
+                        lines[used++] = line;
+                lines.resize(used);
+            }
+            if (lines.empty() || lastLine - lines.back() >= lineStride)
+                lines.push_back(lastLine);
         }
         if (text[i] == L'\n' || (text[i] == L'\r' && (i + 1 == text.size() || text[i + 1] != L'\n')))
             ++result.totalLines;
     }
+    if (!result.lines.empty() && result.lines.back() != lastLine)
+        result.lines.push_back(lastLine);
     return result;
 }
 inline MatchCount countMatches(std::wstring_view text, std::wstring_view query, size_t start,

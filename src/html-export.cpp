@@ -53,11 +53,21 @@ std::wstring exportUrl(std::wstring_view value, const std::filesystem::path &doc
             return safeUrl(value);
         path = std::filesystem::absolute(document).parent_path() / path;
     }
-    std::wstring url(32768, L'\0');
-    size = (DWORD)url.size();
-    if (FAILED(UrlCreateFromPathW(path.lexically_normal().c_str(), url.data(), &size, 0)))
-        return {};
-    url.resize(size);
+    // UrlCreateFromPathW can escape accented characters using the ANSI code
+    // page. URL consumers (including our reader) decode percent bytes as UTF-8.
+    auto encoded = toUtf8(path.lexically_normal().generic_wstring());
+    std::wstring url = encoded.starts_with("//") ? L"file:" : L"file:///";
+    constexpr wchar_t hex[] = L"0123456789ABCDEF";
+    for (unsigned char c : encoded) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            std::string_view("/:-._~").find((char)c) != std::string_view::npos)
+            url += (wchar_t)c;
+        else {
+            url += L'%';
+            url += hex[c >> 4];
+            url += hex[c & 15];
+        }
+    }
     return safeUrl(url + suffix);
 }
 // One stack per HTML flow, including nested table cells. Presentation markers
@@ -156,8 +166,9 @@ std::string exportHtml(const Document &d) {
         auto url = exportUrl(image.url, d.path);
         auto linked = std::find_if(imageBlock.runs.begin(), imageBlock.runs.end(),
                                    [](const Run &run) { return !run.link.empty(); });
-        if (linked != imageBlock.runs.end())
-            output += L"<a href=\"" + exportUrl(linked->link, d.path) + L"\">";
+        auto href = linked == imageBlock.runs.end() ? std::wstring{} : exportUrl(linked->link, d.path);
+        if (!href.empty())
+            output += L"<a href=\"" + href + L"\">";
         bool picture = !image.lightUrl.empty() || !image.darkUrl.empty();
         if (picture) {
             output += L"<picture>";
@@ -175,7 +186,7 @@ std::string exportHtml(const Document &d) {
         if (image.height)
             output += L" height=\"" + std::to_wstring(image.height) + L"\"";
         output += picture ? L"></picture>" : L">";
-        if (linked != imageBlock.runs.end())
+        if (!href.empty())
             output += L"</a>";
     };
     auto inlineText = [&](const Block &b, size_t start, size_t length) {
@@ -207,16 +218,25 @@ std::string exportHtml(const Document &d) {
             return result;
         };
         size_t end = std::min(start + length, d.text.size()), at = start;
+        uint32_t activeLink = 0;
         for (auto &run : b.runs) {
             size_t a = std::max<size_t>(start, run.start),
                    e = std::min<size_t>(end, (size_t)run.start + run.length);
             if (e <= a)
                 continue;
+            if (activeLink && (activeLink != run.linkId || a != at)) {
+                out += L"</a>";
+                activeLink = 0;
+            }
             if (a > at)
                 out += text(at, a - at);
-            auto link = exportUrl(run.link, d.path);
-            if (!link.empty())
-                out += L"<a href=\"" + link + L"\">";
+            if (!activeLink && !run.link.empty()) {
+                auto link = exportUrl(run.link, d.path);
+                if (!link.empty()) {
+                    out += L"<a href=\"" + link + L"\">";
+                    activeLink = run.linkId;
+                }
+            }
             if (run.style & Bold)
                 out += L"<strong>";
             if (run.style & Italic)
@@ -225,7 +245,7 @@ std::string exportHtml(const Document &d) {
                 out += L"<u>";
             if (run.style & Strike)
                 out += L"<del>";
-            if (run.style & Mono)
+            if ((run.style & Mono) && b.kind != Kind::Code)
                 out += L"<code>";
             if (run.style & Keycap)
                 out += L"<kbd>";
@@ -244,7 +264,7 @@ std::string exportHtml(const Document &d) {
                 out += L"</sub>";
             if (run.style & Keycap)
                 out += L"</kbd>";
-            if (run.style & Mono)
+            if ((run.style & Mono) && b.kind != Kind::Code)
                 out += L"</code>";
             if (run.style & Strike)
                 out += L"</del>";
@@ -254,17 +274,20 @@ std::string exportHtml(const Document &d) {
                 out += L"</em>";
             if (run.style & Bold)
                 out += L"</strong>";
-            if (!link.empty())
-                out += L"</a>";
             at = e;
         }
+        if (activeLink)
+            out += L"</a>";
         if (at < end)
             out += text(at, end - at);
         return out;
     };
-    std::function<void(const Blocks &)> render = [&](const Blocks &blocks) {
+    std::function<void(const Blocks &, unsigned)> render = [&](const Blocks &blocks,
+                                                               unsigned enclosingQuotes) {
         Containers containers(html);
         bool table = false, gridOpen = false;
+        int32_t tableIdentity = 0;
+        unsigned tableQuotes = 0;
         bool codeOpen = false;
         uint32_t codeIdentity = 0;
         unsigned codeQuotes = 0;
@@ -290,49 +313,63 @@ std::string exportHtml(const Document &d) {
         uint32_t groupIdentity = UINT32_MAX;
         std::wstring openSection;
         const void *tracks = nullptr;
-        auto closeGrid = [&] {
-            if (gridOpen) {
-                if (!openSection.empty())
-                    html += L"</" + openSection + L">";
-                html += L"</table>";
-            }
-            gridOpen = false;
+        auto openTable = [&](unsigned quotes) {
+            tableQuotes = quotes;
+            for (unsigned q = 0; q < quotes; ++q)
+                html += L"<blockquote>";
+            html += L"<table>";
+        };
+        auto closeTable = [&] {
+            if (!table && !gridOpen)
+                return;
+            if (!openSection.empty())
+                html += L"</" + openSection + L">";
+            html += L"</table>";
+            for (unsigned q = 0; q < tableQuotes; ++q)
+                html += L"</blockquote>";
+            table = gridOpen = false;
             openSection.clear();
             groupIdentity = UINT32_MAX;
         };
-        for (auto &b : blocks) {
-            bool textBlock =
-                (b.kind == Kind::Paragraph || b.kind == Kind::Heading) && !(b.image && b.image->inlineImages);
-            if (!textTag.empty() && (!textBlock || !b.continuation || b.codeStart != textIdentity))
+        auto beginSection = [&](TableSection type, uint32_t identity) {
+            if (groupIdentity == identity)
+                return;
+            if (!openSection.empty())
+                html += L"</" + openSection + L">";
+            openSection = type == TableSection::Head   ? L"thead"
+                          : type == TableSection::Foot ? L"tfoot"
+                                                       : L"tbody";
+            groupIdentity = identity;
+            html += L"<" + openSection + L">";
+        };
+        for (size_t blockIndex = 0; blockIndex < blocks.size(); ++blockIndex) {
+            const auto &b = blocks[blockIndex];
+            bool imageBlock = (b.kind == Kind::Image && b.image) || (b.image && b.image->inlineImages);
+            bool headingPart = !textTag.empty() && textTag.front() == L'h' && b.level &&
+                               (imageBlock || b.kind == Kind::Paragraph);
+            bool textBlock = (b.kind == Kind::Paragraph || b.kind == Kind::Heading) && !imageBlock;
+            if (!textTag.empty() && !headingPart &&
+                (!textBlock || !b.continuation || b.codeStart != textIdentity))
                 closeText();
             if (codeOpen && (b.kind != Kind::Code || b.codeStart != codeIdentity))
                 closeCode();
-            if (gridOpen && !b.table)
-                closeGrid();
-            bool markdownHeader =
-                b.header && !b.continuation &&
-                (b.markdownTable || std::none_of(b.cells.begin(), b.cells.end(),
-                                                 [](const Cell &cell) { return cell.content != nullptr; }));
-            if (table && (b.kind != Kind::Table || markdownHeader)) {
-                html += L"</table>";
-                table = false;
-            }
+            if (gridOpen && (!b.table || !b.table->continued || tracks != b.table->tracks.get()))
+                closeTable();
+            if (table && (b.kind != Kind::Table || b.table || b.ordinal != tableIdentity ||
+                          (b.markdownTable && b.header && !b.continuation)))
+                closeTable();
             auto markerSize = containers.next(b, d.text);
-            unsigned quotes = b.quote - (b.alert != Alert::None && b.quote > 0);
+            unsigned depth = b.quote - (b.alert != Alert::None && b.quote > 0);
+            unsigned quotes = depth > enclosingQuotes ? depth - enclosingQuotes : 0;
             if (b.table) {
-                if (table) {
-                    html += L"</table>";
-                    table = false;
-                }
-                if (!gridOpen || !b.table->continued || tracks != b.table->tracks.get()) {
-                    closeGrid();
-                    html += L"<table>";
+                if (!gridOpen) {
+                    openTable(quotes);
                     gridOpen = true;
                     tracks = b.table->tracks.get();
                 }
                 if (b.table->captions) {
                     html += L"<caption>";
-                    render(*b.table->captions);
+                    render(*b.table->captions, depth);
                     html += L"</caption>";
                 }
                 if (!b.table->continued && b.table->declaredColumns) {
@@ -356,16 +393,7 @@ std::string exportHtml(const Document &d) {
                 });
                 size_t at = 0;
                 for (auto &group : b.table->groups) {
-                    const wchar_t *section = group.section == TableSection::Head   ? L"thead"
-                                             : group.section == TableSection::Foot ? L"tfoot"
-                                                                                   : L"tbody";
-                    if (groupIdentity != group.identity) {
-                        if (!openSection.empty())
-                            html += L"</" + openSection + L">";
-                        openSection = section;
-                        groupIdentity = group.identity;
-                        html += L"<" + openSection + L">";
-                    }
+                    beginSection(group.section, group.identity);
                     for (unsigned row = group.first; row < group.first + group.rows; ++row) {
                         html += L"<tr>";
                         while (at < ordered.size() && ordered[at]->row == row) {
@@ -387,7 +415,7 @@ std::string exportHtml(const Document &d) {
                                         (cell.percent ? L"%" : L"") + L"\"";
                             html += L">";
                             if (cell.content)
-                                render(*cell.content);
+                                render(*cell.content, depth);
                             else
                                 html += inlineText(b, cell.start, cell.length);
                             html += L"</" + std::wstring(tag) + L">";
@@ -396,14 +424,25 @@ std::string exportHtml(const Document &d) {
                     }
                 }
                 if (!b.table->continues)
-                    closeGrid();
+                    closeTable();
             } else if (b.kind == Kind::Table) {
                 if (!table) {
-                    html += L"<table>";
+                    openTable(quotes);
+                    tableIdentity = b.ordinal;
                     table = true;
                 }
+                if (!b.markdownTable)
+                    beginSection((TableSection)b.level, b.codeStart);
+                // The reader bounds the layout of a long row in pieces. Rejoin
+                // columns independently to restore the single logical row.
+                auto first = blockIndex;
+                while (blockIndex + 1 < blocks.size() && blocks[blockIndex + 1].kind == Kind::Table &&
+                       blocks[blockIndex + 1].continuation &&
+                       blocks[blockIndex + 1].cells.size() == b.cells.size())
+                    ++blockIndex;
                 html += L"<tr>";
-                for (auto &cell : b.cells) {
+                for (size_t j = 0; j < b.cells.size(); ++j) {
+                    auto &cell = b.cells[j];
                     auto tag = (cell.content ? cell.header : b.header) ? L"th" : L"td";
                     html += L"<" + std::wstring(tag) + L" style=\"text-align:" +
                             (cell.align == 3   ? L"right"
@@ -419,9 +458,12 @@ std::string exportHtml(const Document &d) {
                             L" width=\"" + std::to_wstring(cell.width) + (cell.percent ? L"%" : L"") + L"\"";
                     html += L">";
                     if (cell.content)
-                        render(*cell.content);
+                        render(*cell.content, depth);
                     else
-                        html += inlineText(b, cell.start, cell.length);
+                        for (size_t part = first; part <= blockIndex; ++part) {
+                            auto &row = blocks[part];
+                            html += inlineText(row, row.cells[j].start, row.cells[j].length);
+                        }
                     html += L"</" + std::wstring(tag) + L">";
                 }
                 html += L"</tr>";
@@ -447,12 +489,14 @@ std::string exportHtml(const Document &d) {
                 html += L"<hr>";
                 for (unsigned q = 0; q < quotes; ++q)
                     html += L"</blockquote>";
-            } else if ((b.kind == Kind::Image && b.image) || (b.image && b.image->inlineImages)) {
-                for (unsigned q = 0; q < quotes; ++q)
-                    html += L"<blockquote>";
-                html += b.align == 2   ? L"<p style=\"text-align:center\">"
-                        : b.align == 3 ? L"<p style=\"text-align:right\">"
-                                       : L"<p>";
+            } else if (imageBlock) {
+                if (!headingPart) {
+                    for (unsigned q = 0; q < quotes; ++q)
+                        html += L"<blockquote>";
+                    html += b.align == 2   ? L"<p style=\"text-align:center\">"
+                            : b.align == 3 ? L"<p style=\"text-align:right\">"
+                                           : L"<p>";
+                }
                 if (b.image && b.image->inlineImages)
                     for (auto &image : *b.image->inlineImages) {
                         emitImage(html, image);
@@ -460,9 +504,11 @@ std::string exportHtml(const Document &d) {
                     }
                 else
                     emitImage(html, b);
-                html += L"</p>";
-                for (unsigned q = 0; q < quotes; ++q)
-                    html += L"</blockquote>";
+                if (!headingPart) {
+                    html += L"</p>";
+                    for (unsigned q = 0; q < quotes; ++q)
+                        html += L"</blockquote>";
+                }
             } else {
                 auto tag = b.kind == Kind::Heading
                                ? L"h" + std::to_wstring(std::clamp((unsigned)b.level, 1u, 6u))
@@ -487,12 +533,10 @@ std::string exportHtml(const Document &d) {
         }
         closeText();
         closeCode();
-        closeGrid();
-        if (table)
-            html += L"</table>";
+        closeTable();
         containers.finish();
     };
-    render(d.blocks);
+    render(d.blocks, 0);
     html += L"</body></html>";
     return toUtf8(html);
 }

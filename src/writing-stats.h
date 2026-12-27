@@ -1,6 +1,7 @@
 #pragma once
 #include "edit.h"
 #include "line-endings.h"
+#include "word-character.h"
 #include <algorithm>
 #include <cwctype>
 
@@ -15,10 +16,6 @@ inline WritingStats writingStats(std::wstring_view text, size_t from, size_t to,
                                  const std::atomic_bool &cancel) {
     WritingStats result;
     bool inWord = false, inSelection = false;
-    auto letter = [](wchar_t c) {
-        return c < 128 ? (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-                       : !!iswalnum(c);
-    };
     for (size_t i = 0; i < text.size(); ++i) {
         if (!(i & 4095) && cancel.load())
             return {};
@@ -26,16 +23,14 @@ inline WritingStats writingStats(std::wstring_view text, size_t from, size_t to,
         if (IS_LOW_SURROGATE(c) && i && IS_HIGH_SURROGATE(text[i - 1]))
             continue;
         ++result.characters;
-        bool base = letter(c);
+        auto part = wordPart(text, i);
+        bool base = part == WordPart::LetterOrDigit;
         bool join = false;
         if (inWord && !base) {
             if (c == L'\'' || c == L'’' || c == L'-')
-                join = i + 1 < text.size() && letter(text[i + 1]);
-            else if (c >= 128 && !IS_HIGH_SURROGATE(c)) {
-                WORD type = 0;
-                GetStringTypeW(CT_CTYPE3, &c, 1, &type);
-                join = (type & (C3_NONSPACING | C3_VOWELMARK)) != 0;
-            }
+                join = i + 1 < text.size() && wordPart(text, i + 1) == WordPart::LetterOrDigit;
+            else
+                join = part == WordPart::Mark;
         }
         if (base && !inWord)
             ++result.words;

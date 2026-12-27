@@ -894,6 +894,24 @@ for accept in (False, True):
                 wait(lambda: "World" in text(edit), "themed Replace All")
                 u.SendMessageW(edit, 0x00C7, 0, 0)
                 wait(lambda: text(edit) == source, "themed Replace All undo")
+                # All three dialog actions must use the reader's word boundaries.
+                prefix = "𐐀cat cat𠀀 _cat cat_ cat\u0301 écat cat猫 "
+                set_text(edit, prefix + "cat. cat!")
+                u.SendMessageW(edit, 0x00B1, 0, 0)
+                set_text(u.GetDlgItem(find, 0x480), "cat")
+                set_text(u.GetDlgItem(find, 0x481), "dog")
+                whole = u.GetDlgItem(find, 0x410)
+                if not u.SendMessageW(whole, 0x00F0, 0, 0):
+                    u.SendMessageW(whole, 0x00F5, 0, 0)
+                u.SendMessageW(u.GetDlgItem(find, 1), 0x00F5, 0, 0)
+                position = len(prefix.encode("utf-16le")) // 2
+                assert u.SendMessageW(edit, 0x00B0, 0, 0) == position + ((position + 3) << 16)
+                u.SendMessageW(u.GetDlgItem(find, 0x400), 0x00F5, 0, 0)
+                wait(lambda: text(edit) == prefix + "dog. cat!", "replace a whole word")
+                u.PostMessageW(replace_all, 0x00F5, 0, 0)
+                wait(lambda: text(edit) == prefix + "dog. dog!", "replace remaining whole words")
+                set_text(edit, source)
+                print("PASS: whole-word Find Next, Replace and Replace All agree")
             command(find, 2)
             wait(lambda: not u.IsWindowVisible(find), "close find dialog")
         print("PASS: Replace follows dark/light theme while open")

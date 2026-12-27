@@ -50,6 +50,7 @@ SaveResult saveDraft(const std::filesystem::path &path, std::wstring_view text, 
 struct Diagnostic {
     size_t offset = 0, length = 0, line = 1;
     std::wstring message;
+    size_t omitted = 0;
 };
 #ifdef VMD_TESTING
 std::vector<Diagnostic> validateDraft(const Document &document, const std::atomic_bool &cancel);

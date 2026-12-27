@@ -946,11 +946,15 @@ void Editor::updateWarnings() {
     auto rows = (int)std::clamp<size_t>(diagnostics.size(), 1, 5);
     if (std::exchange(warningRows, rows) != rows && expanded)
         PostMessageW(owner, EditorLayout, 0, 0);
-    auto label = std::to_wstring(diagnostics.size()) + (diagnostics.size() == 1 ? L" warning" : L" warnings");
+    auto total = diagnostics.size();
+    if (total && diagnostics.back().omitted)
+        total += diagnostics.back().omitted - 1;
+    auto label = std::to_wstring(total) + (total == 1 ? L" warning" : L" warnings");
     SetWindowTextW(buttons[8], label.c_str());
     SendMessageW(warningList, LB_RESETCONTENT, 0, 0);
     for (auto &issue : diagnostics) {
-        auto text = L"Line " + std::to_wstring(issue.line) + L": " + issue.message;
+        auto text =
+            issue.omitted ? issue.message : L"Line " + std::to_wstring(issue.line) + L": " + issue.message;
         SendMessageW(warningList, LB_ADDSTRING, 0, (LPARAM)text.c_str());
     }
     if (diagnostics.empty())
@@ -1944,26 +1948,24 @@ void Editor::findAction(DWORD flags) {
     }
     CHARRANGE selection;
     SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&selection);
-    FINDTEXTEXW find{};
-    find.lpstrText = findBuffer.data();
-    if (flags & FR_REPLACE) {
-        find.chrg = selection;
-        if (SendMessageW(input, EM_FINDTEXTEXW, options | FR_DOWN, (LPARAM)&find) >= 0 &&
-            find.chrgText.cpMin == selection.cpMin && find.chrgText.cpMax == selection.cpMax) {
-            SendMessageW(input, EM_REPLACESEL, TRUE, (LPARAM)replaceBuffer.data());
-            SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&selection);
-        }
+    // Rich Edit uses different word boundaries for underscores and some
+    // scripts. Find Next, Replace and Replace All must agree on every match.
+    std::wstring_view query = findBuffer.data();
+    SearchOptions searchOptions{!!(options & FR_MATCHCASE), !!(options & FR_WHOLEWORD)};
+    captureText();
+    if ((flags & FR_REPLACE) && selection.cpMax - selection.cpMin == (LONG)query.size() &&
+        matchesAt(cachedText, query, selection.cpMin, searchOptions)) {
+        SendMessageW(input, EM_REPLACESEL, TRUE, (LPARAM)replaceBuffer.data());
+        SendMessageW(input, EM_EXGETSEL, 0, (LPARAM)&selection);
+        captureText();
     }
     bool backward = !(flags & FR_DOWN);
-    find.chrg = {backward ? selection.cpMin : selection.cpMax, backward ? 0 : -1};
-    auto result = SendMessageW(input, EM_FINDTEXTEXW, options, (LPARAM)&find);
-    if (result < 0) {
-        captureText();
-        find.chrg = {backward ? (LONG)cachedText.size() : 0, backward ? 0 : -1};
-        result = SendMessageW(input, EM_FINDTEXTEXW, options, (LPARAM)&find);
-    }
+    const std::atomic_bool stop{false};
+    auto result = findMatch(cachedText, query, backward ? selection.cpMin : selection.cpMax, backward, stop,
+                            searchOptions);
     if (result >= 0) {
-        SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&find.chrgText);
+        CHARRANGE match{result, result + (LONG)query.size()};
+        SendMessageW(input, EM_EXSETSEL, 0, (LPARAM)&match);
         SendMessageW(input, EM_SCROLLCARET, 0, 0);
     } else
         themedMessageBox(owner, L"No matches.", L"Find in source", MB_OK | MB_ICONINFORMATION);
@@ -3567,7 +3569,8 @@ LRESULT Editor::message(UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (LOWORD(wp) == 101 && HIWORD(wp) == LBN_SELCHANGE) {
             auto at = SendMessageW(warningList, LB_GETCURSEL, 0, 0);
-            if (at >= 0 && (size_t)at < diagnostics.size() && checkedRevision == revision) {
+            if (at >= 0 && (size_t)at < diagnostics.size() && !diagnostics[at].omitted &&
+                checkedRevision == revision) {
                 preview = false;
                 refreshModes();
                 CHARRANGE range{(LONG)diagnostics[at].offset,

@@ -70,7 +70,7 @@ typedef enum MD_BLOCKTYPE {
      * Detail: Structure MD_BLOCK_LI_DETAIL. */
     MD_BLOCK_LI,
 
-    /* <hr> */
+    /* <hr> (Voltura: MD_BLOCK_P_DETAIL) */
     MD_BLOCK_HR,
 
     /* <h1>...</h1> (for levels up to 6)
@@ -87,11 +87,12 @@ typedef enum MD_BLOCKTYPE {
      * in verbatim form to the HTML output. */
     MD_BLOCK_HTML,
 
-    /* <p>...</p> */
+    /* <p>...</p> (Voltura: MD_BLOCK_P_DETAIL) */
     MD_BLOCK_P,
 
     /* <table>...</table> and its contents.
      * Detail: Structure MD_BLOCK_TABLE_DETAIL (for MD_BLOCK_TABLE),
+     *         structure MD_BLOCK_TR_DETAIL (for MD_BLOCK_TR),
      *         structure MD_BLOCK_TD_DETAIL (for MD_BLOCK_TH and MD_BLOCK_TD)
      * Note all of these are used only if extension MD_FLAG_TABLES is enabled. */
     MD_BLOCK_TABLE,
@@ -331,13 +332,31 @@ typedef struct MD_BLOCK_CODE_DETAIL {
     MD_ATTRIBUTE info;
     MD_ATTRIBUTE lang;
     MD_CHAR fence_char;         /* The character used for fenced code block; or zero for indented code block. */
+    /* Voltura: the opening run, plus the parser's actual closing decision. */
+    MD_OFFSET fence_offset;
+    MD_SIZE fence_length;
+    int fence_closed;
 } MD_BLOCK_CODE_DETAIL;
+
+/* Voltura: borrowed source offsets for editing. All ends are exclusive. */
+typedef struct MD_BLOCK_P_DETAIL {
+    MD_OFFSET source_begin, source_end;
+} MD_BLOCK_P_DETAIL;
+
+typedef struct MD_BLOCK_TR_DETAIL {
+    MD_OFFSET source_begin, source_end;
+    /* Each raw cell occupies [bounds[i], bounds[i+1] - 1). */
+    const MD_OFFSET* bounds;
+    MD_SIZE count;
+} MD_BLOCK_TR_DETAIL;
 
 /* Detailed info for MD_BLOCK_TABLE. */
 typedef struct MD_BLOCK_TABLE_DETAIL {
     unsigned col_count;         /* Count of columns in the table. */
     unsigned head_row_count;    /* Count of rows in the table header (currently always 1) */
     unsigned body_row_count;    /* Count of rows in the table body */
+    MD_OFFSET source_begin, source_end;
+    MD_OFFSET delimiter_begin, delimiter_end;
 } MD_BLOCK_TABLE_DETAIL;
 
 /* Detailed info for MD_BLOCK_TH and MD_BLOCK_TD. */
@@ -354,6 +373,7 @@ typedef struct MD_BLOCK_ADMONITION_DETAIL {
 typedef struct MD_SPAN_A_DETAIL {
     MD_ATTRIBUTE href;
     MD_ATTRIBUTE title;
+    MD_OFFSET source_begin;     /* Voltura: opener position, including reference uses. */
     int is_autolink;            /* nonzero if this is an autolink */
 } MD_SPAN_A_DETAIL;
 
@@ -361,6 +381,7 @@ typedef struct MD_SPAN_A_DETAIL {
 typedef struct MD_SPAN_IMG_DETAIL {
     MD_ATTRIBUTE src;
     MD_ATTRIBUTE title;
+    MD_OFFSET source_begin;
 } MD_SPAN_IMG_DETAIL;
 
 /* Detailed info for MD_SPAN_WIKILINK. */

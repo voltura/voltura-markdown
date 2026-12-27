@@ -9,11 +9,12 @@ The reader is a native Windows process with one window per invocation. Its prior
 | File | Responsibility | Change it for |
 | --- | --- | --- |
 | [main.cpp](../src/main.cpp) | Application/window lifecycle, DirectWrite layouts, Direct2D canvas, selection/search, scrolling, themes, toolbar/menu, Help/About navigation | Reading interactions, controls, layout, painting, fullscreen, DPI |
-| [search.h](../src/search.h) | Ordinal search, sparse and dense hit indexes, highlight and marker iteration | Matching, wrapping, cancellation and total-count consistency |
+| [search.h](../src/search.h) / [word-character.h](../src/word-character.h) | Ordinal search, sparse and dense hit indexes, highlights, markers and Unicode character classes shared with word counts | Matching, wrapping, cancellation and total-count consistency |
 | [document.h](../src/document.h) / [document.cpp](../src/document.cpp) | Encodings, MD4C adapter, formatted text, blocks/runs/cells, source segmentation, safe HTML subset | Syntax, text/anchor model, encoding handling, parser bounds |
 | [edit.h](../src/edit.h) / [edit.cpp](../src/edit.cpp) | Markdown text operations and encoding-aware atomic saves | Insertions, source fidelity, conflict detection, warnings |
 | [editor.h](../src/editor.h) / [editor.cpp](../src/editor.cpp) | Lazy native editor, toolbar/dialogs, draft state and background work | Editing interactions, undo, preview, validation scheduling |
-| [editor-tools.h](../src/editor-tools.h) / [editor-tools.cpp](../src/editor-tools.cpp) | Bounded syntax helpers, tables, replacements, managed assets and links | On-demand editing tools; no reader startup work |
+| [editor-tools.h](../src/editor-tools.h) / [editor-tools.cpp](../src/editor-tools.cpp) | Bounded syntax helpers, replacements, managed assets and links | On-demand editing tools |
+| [table-edit.cpp](../src/table-edit.cpp) | Markdown table commands use row and cell boundaries from MD4C | Source positions, container prefixes and caret placement |
 | [editor-analysis.cpp](../src/editor-analysis.cpp) / [parse-listener.h](../src/parse-listener.h) | Collect draft headings and reference diagnostics during the renderer's parse | Draft analysis, validation and source offsets |
 | [file-stamp.h](../src/file-stamp.h) / [file-watch.h](../src/file-watch.h) / [save-dialog.cpp](../src/save-dialog.cpp) | File identity, change notifications and native overwrite consent | External changes, conflict handling and Save As |
 | [recovery.cpp](../src/recovery.cpp) / [picker.cpp](../src/picker.cpp) | Atomic checkpoints and a filterable native list | Recovery and outline selection |
@@ -72,7 +73,7 @@ The shell boundary owns optional per-user registration, file clipboard data, sup
 | Parsing/encoding/source fidelity | [tests.cpp](../tests/tests.cpp), [CommonMark runner](../scripts/commonmark.py), [compatibility guide](COMPATIBILITY.md) |
 | Images, registry, clipboard, Unicode paths | [integration.cpp](../tests/integration.cpp); registry tests use an isolated override |
 | UI Automation, task activation and selection | [external accessibility client](../tests/accessibility.cpp) and [isolated runner](../scripts/test-accessibility.py) |
-| Editing, undo, drafts, conflict prompts and split scrolling | [editor tests](../tests/edit.cpp), [window fixtures](../tests/editor-window.inl), [workflow runner](../scripts/test-editing.py) |
+| Editing, undo, drafts, conflict prompts and split scrolling | [editor tests](../tests/edit.cpp), [regression cases](../tests/maintenance.cpp), [window fixtures](../tests/editor-window.inl), [workflow runner](../scripts/test-editing.py) |
 | Toolbar, search, scrolling, themes, fullscreen, Help/About | `vmd-test.exe --verify-ui`, [showcase fixture](../tests/showcase.md), actual light/dark display inspection |
 | Runtime/resources/icon/version | [package verifier](../scripts/verify-package.py), [artwork notes](../assets/ICON-NOTES.md), clean Windows execution |
 | Startup/layout/memory | [benchmark runner](../scripts/benchmark.py), [performance methodology](../PERFORMANCE.md), actual cold/warm conditions |

@@ -2,9 +2,9 @@
 
 ## Platform
 
-Windows 10/11 x64. The app is Per-Monitor V2 DPI aware and uses Windows system graphics, shell, image, and networking libraries. No separate runtime is required.
+Windows 10/11 x64. The app is Per-Monitor V2 DPI aware and uses Windows system graphics, shell, image, and networking libraries. No separate runtime is required. Whole-word search and word counts use the Windows ICU library to classify letters and digits outside the Basic Multilingual Plane. Windows versions without that library treat those characters as separators.
 
-The 1.4.0 candidate was tested on Windows 11 at 225% scaling. Automated windowed and fullscreen checks simulate changes to 100%, 125%, 150%, 200%, 225% and 300%, including negative window coordinates and a return to the original scale. Physical movement between monitors, Narrator speech and reboot timing were not tested for this candidate. See [performance and verification](../PERFORMANCE.md).
+The 1.4.1 candidate was tested on Windows 11 at 225% scaling. Automated windowed and fullscreen checks simulate changes to 100%, 125%, 150%, 200%, 225% and 300%, including negative window coordinates and a return to the original scale. Physical movement between monitors, Narrator speech and reboot timing were not tested for this candidate. See [performance and verification](../PERFORMANCE.md).
 
 Earlier releases have additional hardware coverage. The maintainer reported clean Windows execution and default-app association checks on 2026-10-17. Separate launches after reboot met the 500 ms small-file and 2 s 10 MiB targets with Windows prefetching enabled. A display trace measured 59.6 displayed updates/s on a 60 Hz display with the 10 MiB workload.
 

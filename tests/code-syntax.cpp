@@ -35,6 +35,10 @@ int main() {
     check(codeTokens(L"const x = 42", L"unknown").empty());
     check(codeTokens(L"", L"ts").empty());
     check(codeTokens(L"https://example.com", L"plain").empty());
+    check(has(L"$bytes = 10MB", L"ps1", L"10MB", CodeColor::Number));
+    check(has(L"int 变量１２ = 1; ٢; return;", L"cpp", L"return", CodeColor::Keyword));
+    check(has(L"const f = () => /https?:\\/\\//i;", L"js", L"/https?:\\/\\//i", CodeColor::String));
+    check(has(L"select arr[1], [user] from t", L"sql", L"1", CodeColor::Number));
     unsigned goalFailures = 0;
     auto goalCheck = [&](bool ok, const char *name) {
         if (!ok) {

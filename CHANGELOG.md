@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.1 - 2026-12-27
+
+- Keep table edits inside their original lists and quotes. Preserve headings, code fences and text immediately after a table.
+- Preserve mixed line endings and leading Unicode characters on save. Keep the last good recovery checkpoint if a new draft contains an incomplete character.
+- Navigate formatted links and linked images with F7. Report headings inside tables and formatting changes to Windows accessibility tools.
+- Count and replace whole words consistently around supplementary Unicode letters. Keep search markers visible near the end of long files.
+- Preserve headings, captions, table groups and local image paths when exporting HTML. Correct source and code highlighting in the editor and reader.
+- See the [100 fixes and their regression tests](docs/releases/1.4.1-fixes.md).
+
 ## 1.4.0 - 2026-12-21
 
 - Open large documents faster and keep the first search result independent of counting. Reuse complete search indexes when moving between matches.

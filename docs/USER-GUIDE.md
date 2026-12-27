@@ -61,7 +61,7 @@ Fullscreen controls hide after inactivity and return with pointer movement or ke
 
 Press **Ctrl+Shift+O**, type part of a heading and use the arrow keys to select a result. **Enter** jumps to the section. **Alt+Left** returns to the previous reading position, including after following a heading link or starting a search. Use **Alt+Right** to move forward again. History stays in the current document.
 
-**F7** and **Shift+F7** move between links in the formatted reader. **Enter** opens the selected link. The reader exposes document text, selection, heading styles and visible text ranges to Windows UI Automation. Windows contrast themes take priority over the app palette.
+**F7** and **Shift+F7** move between links in the formatted reader. Each link is one stop, including links with several text styles or an image. **Enter** opens the selected link. Windows UI Automation provides access to document text, the selection, heading levels, text formatting and visible ranges. Windows contrast themes take priority over the app palette.
 
 ## Find text
 
@@ -79,13 +79,13 @@ The edit toolbar provides Heading (levels 1–6 or Normal text), Bold (**Ctrl+B*
 
 Check a task in the preview to update the Markdown in the draft. You can also press **Ctrl+Enter** on a task line in source after the preview has caught up. Each change has one Undo step. Reader mode remains read-only. **Code** wraps the selection in a fenced block or inserts a selected placeholder.
 
-**Preview** or **Ctrl+Shift+V** shows the formatted draft; **Source** returns to editing with caret, scroll, and undo history retained. **Ctrl+F** opens Find; **Ctrl+H** opens Find/Replace, with Match case, Whole word, Replace, and Replace All. Replace All runs in the background and creates one undo step. A changed draft rejects an older replacement result.
+**Preview** or **Ctrl+Shift+V** shows the formatted draft; **Source** returns to editing with caret, scroll, and undo history retained. **Ctrl+F** opens Find; **Ctrl+H** opens Find/Replace, with Match case, Whole word, Replace, and Replace All. With **Whole word** selected, searching for `cat` skips `cat_name` and `cats`. Replace All runs in the background and creates one undo step. A changed draft rejects an older replacement result.
 
 Enter continues list numbers, unchecked tasks, quotes, and indentation; an empty item ends its marker. Shift+Enter inserts a source newline without continuing a list marker. Tab inserts a tab at the caret or indents selected lines; Shift+Tab removes indentation. **Ctrl+Tab** moves to the edit controls, where Tab/Shift+Tab move between controls. More → **Document outline** (**Ctrl+Shift+O**) filters headings and jumps to a section. Insert → **Link to heading** creates an internal link. Ctrl+click a preview block to reach its source. Split scrolling follows the source location of rendered blocks in both directions. Turn this off in More → **Synchronize split scrolling**.
 
 More → **Document statistics** (**Ctrl+Shift+D**) counts words, characters and lines in the Markdown source, including text in code and link destinations. It also shows selection counts, the starting line and column and the saved file's encoding, line endings and byte size. Counts run only when requested.
 
-Insert → **Edit table at caret** adds/removes rows and columns or changes a column's alignment. Place the caret in the relevant cell first; header rows and the last column cannot be deleted. **Source and code highlighting** colors the visible source after a pause, with common code tokens inside fenced blocks. It can be switched off in More.
+Insert → **Edit table at caret** adds/removes rows and columns or changes a column's alignment. Place the caret in the relevant cell first. You can edit tables inside lists and block quotes. The header row and the last column cannot be deleted. **Source and code highlighting** colors the visible source after a pause, with common code tokens inside fenced blocks. It can be switched off in More.
 
 Save a document before adding managed images. Drop an image file into an editing window, use **Copy image into assets folder**, or paste a clipboard image with Ctrl+V / **Paste image from clipboard**. Files are copied into `<document-name>.assets` beside the document; names never overwrite an existing image. PNG/JPEG/GIF/SVG/BMP/WebP file types are accepted; preview depends on Windows image codecs and the supported SVG subset. Clipboard images are encoded as PNG in the background. Markdown-file drops still open documents normally. Save As rebases local image/link destinations when changing folders; it leaves the existing asset files in place.
 
